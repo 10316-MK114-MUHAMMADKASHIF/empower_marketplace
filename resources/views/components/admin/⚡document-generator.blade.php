@@ -22,6 +22,7 @@ use App\Models\Package;
 use App\Models\Practice;
 use App\Models\User;
 use App\Support\Questionnaires;
+use App\Services\IntakeReviewStarter;
 use Illuminate\Support\Collection;
 use Livewire\Attributes\Computed;
 use Livewire\Attributes\Url;
@@ -321,6 +322,11 @@ new class extends Component
 
         $uploads->each(fn (IntakeUpload $upload) => ProcessIntakeUpload::dispatch($upload));
 
+        // A submission that reaches "Submitted" here (admin test uploads) is automatically moved
+        // to "under review" and the AI + included document generation kicked off right away — no
+        // manual "Mark as Under Review" step needed.
+        app(IntakeReviewStarter::class)->start($submission);
+
         $this->ensureExpectedDocumentsExist($order, $submission);
 
         $this->questionnaireFiles = [];
@@ -534,7 +540,7 @@ new class extends Component
         <div class="bg-white border border-empower-border rounded-[1.25rem] shadow-[0_18px_50px_rgba(10,32,55,0.08)] p-5 flex flex-wrap items-center justify-between gap-3">
             <div>
                 <p class="text-sm text-empower-muted">Test order #{{ $order->id }}</p>
-                <p class="text-base font-semibold text-navy">{{ $order->user->name }} &middot; {{ $order->package->name }}</p>
+                <p class="text-base font-semibold text-navy">{{ $order->user->name }} &middot; {{ $order->package?->name ?? 'Package removed' }}</p>
             </div>
             <div class="flex gap-2">
                 @if($order->intakeSubmission)

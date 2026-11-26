@@ -11,7 +11,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 
 #[Fillable([
     'user_id', 'name', 'logo_path', 'address',
-    'specialty', 'billable_providers_count',
+    'specialty', 'billable_providers_count', 'scheduled_billable_providers',
     'is_profile_locked', 'locked_at',
     'compliance_officer_name', 'compliance_officer_phone', 'compliance_officer_email',
     'hipaa_privacy_officer_name', 'hipaa_privacy_officer_phone', 'hipaa_privacy_officer_email',
@@ -29,6 +29,10 @@ class Practice extends Model
 {
     /** @use HasFactory<PracticeFactory> */
     use HasFactory;
+
+    /** The shared Empower Compliance Hotline (public/compliance hotline poster_empower.pdf), used by
+     *  practices that chose "Use the Empower compliance hotline" (uses_ehcp_hotline). */
+    public const EMPOWER_HOTLINE_PHONE = '(877) 204-7634';
 
     public const SPECIALTIES = [
         'General Practice', 'Family Medicine', 'Internal Medicine', 'Pediatrics', 'Cardiology',
@@ -67,6 +71,7 @@ class Practice extends Model
             'account_status' => 'boolean',
             'locked_at' => 'datetime',
             'billable_providers_count' => 'integer',
+            'scheduled_billable_providers' => 'integer',
             'uses_ehcp_hotline' => 'boolean',
             'hotline_poster_count' => 'integer',
             'compliance_committee_members' => 'array',

@@ -11,11 +11,13 @@ use App\Models\User;
 use App\Services\MtbcCardCipher;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Session\TokenMismatchException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Password;
+use Illuminate\Support\Facades\Route;
 use Livewire\Features\SupportTesting\Testable;
 use Livewire\Livewire;
 use Tests\TestCase;
@@ -32,6 +34,22 @@ class AuthTest extends TestCase
             ->get(route('login'))
             ->assertOk()
             ->assertSee('Welcome back');
+    }
+
+    public function test_guest_is_redirected_home_from_auth_protected_pages(): void
+    {
+        $this->get(route('password.edit'))
+            ->assertRedirect(route('home'));
+    }
+
+    public function test_expired_session_csrf_failure_redirects_home(): void
+    {
+        Route::get('/__test-session-expired', fn () => throw new TokenMismatchException);
+
+        $this->get('/__test-session-expired')
+            ->assertRedirect(route('home'))
+            ->assertSessionHas('toast', 'Your session has expired. Please sign in again.')
+            ->assertSessionHas('toast_type', 'error');
     }
 
     public function test_login_with_valid_credentials_and_no_orders_goes_to_the_pricing_section_to_choose_a_package(): void
@@ -209,7 +227,61 @@ class AuthTest extends TestCase
             ->assertSee('Sign in with');
     }
 
+    public function test_password_fields_have_a_show_password_toggle(): void
+    {
+        $this->withoutVite()
+            ->get(route('login'))
+            ->assertOk()
+            ->assertSee('id="lf-password"', false)
+            ->assertSee(":type=\"show ? 'text' : 'password'\"", false)
+            ->assertSee('aria-label="Show password"', false)
+            ->assertDontSee('data-generate-password', false);
+
+        Livewire::test('auth.login-form')
+            ->call('selectSsoProvider', 'talkehr')
+            ->assertSeeHtml('id="sso-password"')
+            ->assertSeeHtml('aria-label="Show password"');
+    }
+
+    public function test_sso_query_param_opens_that_providers_form_on_the_login_page(): void
+    {
+        Livewire::withQueryParams(['sso' => 'talkehr'])
+            ->test('auth.login-form')
+            ->assertSet('ssoProvider', 'talkehr');
+    }
+
+    public function test_unknown_sso_query_param_is_ignored(): void
+    {
+        Livewire::withQueryParams(['sso' => 'nope'])
+            ->test('auth.login-form')
+            ->assertSet('ssoProvider', null);
+    }
+
     // --- Register page ---
+
+    public function test_register_page_offers_signing_in_with_talkehr_or_carecloud_instead(): void
+    {
+        config(['services.empower_sso_api.providers' => ['talkehr' => 'https://talkehr.test', 'carecloud' => 'https://cch.test/login']]);
+
+        $this->withoutVite()
+            ->get(route('register', ['package' => 'essential']))
+            ->assertOk()
+            ->assertSee('Already use talkEHR or CareCloud?')
+            ->assertSee(route('login', ['sso' => 'talkehr']), false)
+            ->assertSee(route('login', ['sso' => 'carecloud']), false);
+
+        $this->assertSame('essential', session('intended_package'));
+    }
+
+    public function test_register_page_hides_partner_options_when_no_provider_is_configured(): void
+    {
+        config(['services.empower_sso_api.providers' => ['talkehr' => null, 'carecloud' => null]]);
+
+        $this->withoutVite()
+            ->get(route('register'))
+            ->assertOk()
+            ->assertDontSee('data-sso-signup-options', false);
+    }
 
     public function test_register_page_renders(): void
     {
@@ -362,16 +434,16 @@ class AuthTest extends TestCase
         $token = Password::createToken($user);
 
         Livewire::test('auth.reset-password-form', ['token' => $token, 'email' => $user->email])
-            ->set('password', 'new-secret-123')
-            ->set('password_confirmation', 'new-secret-123')
+            ->set('password', 'New-Secret-123!')
+            ->set('password_confirmation', 'New-Secret-123!')
             ->call('resetPassword')
             ->assertHasNoErrors();
 
-        $this->assertTrue(Hash::check('new-secret-123', $user->fresh()->password));
+        $this->assertTrue(Hash::check('New-Secret-123!', $user->fresh()->password));
 
         Livewire::test('auth.login-form')
             ->set('email', $user->email)
-            ->set('password', 'new-secret-123')
+            ->set('password', 'New-Secret-123!')
             ->call('login')
             ->assertRedirect(route('home').'#pricing');
     }
@@ -381,8 +453,8 @@ class AuthTest extends TestCase
         $user = User::factory()->create();
 
         Livewire::test('auth.reset-password-form', ['token' => 'invalid-token', 'email' => $user->email])
-            ->set('password', 'new-secret-123')
-            ->set('password_confirmation', 'new-secret-123')
+            ->set('password', 'New-Secret-123!')
+            ->set('password_confirmation', 'New-Secret-123!')
             ->call('resetPassword')
             ->assertHasErrors(['email']);
     }
@@ -393,7 +465,7 @@ class AuthTest extends TestCase
         $token = Password::createToken($user);
 
         Livewire::test('auth.reset-password-form', ['token' => $token, 'email' => $user->email])
-            ->set('password', 'new-secret-123')
+            ->set('password', 'New-Secret-123!')
             ->set('password_confirmation', 'different')
             ->call('resetPassword')
             ->assertHasErrors(['password']);
@@ -401,16 +473,16 @@ class AuthTest extends TestCase
 
     public function test_reset_password_rejects_reusing_the_current_password(): void
     {
-        $user = User::factory()->create(['password' => 'old-secret-1']);
+        $user = User::factory()->create(['password' => 'Old-Secret-2025!']);
         $token = Password::createToken($user);
 
         Livewire::test('auth.reset-password-form', ['token' => $token, 'email' => $user->email])
-            ->set('password', 'old-secret-1')
-            ->set('password_confirmation', 'old-secret-1')
+            ->set('password', 'Old-Secret-2025!')
+            ->set('password_confirmation', 'Old-Secret-2025!')
             ->call('resetPassword')
             ->assertHasErrors(['password']);
 
-        $this->assertTrue(Hash::check('old-secret-1', $user->fresh()->password));
+        $this->assertTrue(Hash::check('Old-Secret-2025!', $user->fresh()->password));
     }
 
     // --- Change password (authenticated) ---
@@ -426,66 +498,72 @@ class AuthTest extends TestCase
     {
         $user = User::factory()->create();
 
+        // Changing the password now lives in My Account's "Sign-in & security" section.
+        $this->actingAs($user)
+            ->get(route('password.edit'))
+            ->assertRedirect(route('account').'#security');
+
         $this->withoutVite()
             ->actingAs($user)
-            ->get(route('password.edit'))
+            ->get(route('account'))
             ->assertOk()
-            ->assertSee('Change Password');
+            ->assertSee('Change password')
+            ->assertSee('Update Password');
     }
 
     public function test_authenticated_user_can_change_password(): void
     {
-        $user = User::factory()->create(['password' => 'old-secret-1']);
+        $user = User::factory()->create(['password' => 'Old-Secret-2025!']);
 
         Livewire::actingAs($user)
             ->test('auth.change-password-form')
-            ->set('currentPassword', 'old-secret-1')
-            ->set('password', 'new-secret-2')
-            ->set('password_confirmation', 'new-secret-2')
+            ->set('currentPassword', 'Old-Secret-2025!')
+            ->set('password', 'New-Secret-2026!')
+            ->set('password_confirmation', 'New-Secret-2026!')
             ->call('updatePassword')
             ->assertHasNoErrors();
 
-        $this->assertTrue(Hash::check('new-secret-2', $user->fresh()->password));
+        $this->assertTrue(Hash::check('New-Secret-2026!', $user->fresh()->password));
     }
 
     public function test_changing_password_requires_correct_current_password(): void
     {
-        $user = User::factory()->create(['password' => 'old-secret-1']);
+        $user = User::factory()->create(['password' => 'Old-Secret-2025!']);
 
         Livewire::actingAs($user)
             ->test('auth.change-password-form')
             ->set('currentPassword', 'wrong-password')
-            ->set('password', 'new-secret-2')
-            ->set('password_confirmation', 'new-secret-2')
+            ->set('password', 'New-Secret-2026!')
+            ->set('password_confirmation', 'New-Secret-2026!')
             ->call('updatePassword')
             ->assertHasErrors(['currentPassword']);
 
-        $this->assertTrue(Hash::check('old-secret-1', $user->fresh()->password));
+        $this->assertTrue(Hash::check('Old-Secret-2025!', $user->fresh()->password));
     }
 
     public function test_changing_password_rejects_reusing_the_current_password(): void
     {
-        $user = User::factory()->create(['password' => 'old-secret-1']);
+        $user = User::factory()->create(['password' => 'Old-Secret-2025!']);
 
         Livewire::actingAs($user)
             ->test('auth.change-password-form')
-            ->set('currentPassword', 'old-secret-1')
-            ->set('password', 'old-secret-1')
-            ->set('password_confirmation', 'old-secret-1')
+            ->set('currentPassword', 'Old-Secret-2025!')
+            ->set('password', 'Old-Secret-2025!')
+            ->set('password_confirmation', 'Old-Secret-2025!')
             ->call('updatePassword')
             ->assertHasErrors(['password']);
 
-        $this->assertTrue(Hash::check('old-secret-1', $user->fresh()->password));
+        $this->assertTrue(Hash::check('Old-Secret-2025!', $user->fresh()->password));
     }
 
     public function test_changing_password_requires_matching_confirmation(): void
     {
-        $user = User::factory()->create(['password' => 'old-secret-1']);
+        $user = User::factory()->create(['password' => 'Old-Secret-2025!']);
 
         Livewire::actingAs($user)
             ->test('auth.change-password-form')
-            ->set('currentPassword', 'old-secret-1')
-            ->set('password', 'new-secret-2')
+            ->set('currentPassword', 'Old-Secret-2025!')
+            ->set('password', 'New-Secret-2026!')
             ->set('password_confirmation', 'different')
             ->call('updatePassword')
             ->assertHasErrors(['password']);
@@ -678,6 +756,26 @@ class AuthTest extends TestCase
         $this->assertNull($user->practice->phone);
         $this->assertSame('1011164', session('sso_active_practice.id'));
         $this->assertSame('Riverside Pediatrics', session('sso_active_practice.name'));
+    }
+
+    public function test_signing_in_to_a_practice_saves_its_name_on_that_practices_orders(): void
+    {
+        $this->fakeEmpowerSsoApi($this->multiPracticePayload());
+        $user = User::factory()->create(['email' => 'jane@practice.com']);
+        $package = Package::factory()->create();
+        $order = Order::factory()->create(['user_id' => $user->id, 'package_id' => $package->id, 'external_practice_id' => '1011164']);
+        $other = Order::factory()->create(['user_id' => $user->id, 'package_id' => $package->id, 'external_practice_id' => '1011163']);
+
+        Livewire::test('auth.login-form')
+            ->call('selectSsoProvider', 'talkehr')
+            ->set('ssoUsername', '1163testing')
+            ->set('ssoPassword', 't@lkTest@1234')
+            ->call('loginViaSso')
+            ->set('pickedPracticeId', '1011164')
+            ->call('choosePractice');
+
+        $this->assertSame('Riverside Pediatrics', $order->fresh()->external_practice_name);
+        $this->assertNull($other->fresh()->external_practice_name);
     }
 
     public function test_picking_a_practice_that_is_not_in_the_list_is_refused(): void
@@ -895,6 +993,64 @@ class AuthTest extends TestCase
         $this->assertAuthenticatedAs($user);
         $this->assertSame('Unique Needle Clinic', $user->practice->name);
         $this->assertSame('p1500', $user->practice->external_practice_id);
+    }
+
+    /** A practice first created without details gets its phone and address on a later sign-in. */
+    public function test_a_returning_carecloud_user_gets_a_missing_practice_phone_and_address_filled_in(): void
+    {
+        $this->enableCarecloud();
+        $user = User::factory()->create(['email' => 'talha@practice.com', 'external_id' => '18759d01-226c-4355-89a9-b49b2892d502']);
+        $practice = Practice::factory()->create([
+            'user_id' => $user->id, 'source_system' => 'cch', 'external_practice_id' => '77b81aa8',
+            'phone' => null, 'address' => null,
+        ]);
+        $this->fakeCarecloud($this->carecloudPayload());
+
+        $this->carecloudLogin();
+
+        $practice->refresh();
+        $this->assertSame('3052654200', $practice->phone);
+        $this->assertSame('786 BOSTON POST ROAD, MADISON, CT, 064433036', $practice->address);
+    }
+
+    public function test_a_returning_carecloud_user_keeps_an_already_saved_phone_and_address(): void
+    {
+        $this->enableCarecloud();
+        $user = User::factory()->create(['email' => 'talha@practice.com', 'external_id' => '18759d01-226c-4355-89a9-b49b2892d502']);
+        $practice = Practice::factory()->create([
+            'user_id' => $user->id, 'source_system' => 'cch', 'external_practice_id' => '77b81aa8',
+            'phone' => '2015550100', 'address' => '1 Main St, Newark, NJ, 07102',
+        ]);
+        $this->fakeCarecloud($this->carecloudPayload());
+
+        $this->carecloudLogin();
+
+        $practice->refresh();
+        $this->assertSame('2015550100', $practice->phone);
+        $this->assertSame('1 Main St, Newark, NJ, 07102', $practice->address);
+    }
+
+    /** The response's phone belongs to the selected practice: picking another one must not take it. */
+    public function test_picking_a_practice_other_than_the_selected_one_never_takes_its_phone(): void
+    {
+        $this->enableCarecloud();
+        $user = User::factory()->create(['email' => 'talha@practice.com', 'external_id' => '18759d01-226c-4355-89a9-b49b2892d502']);
+        $practice = Practice::factory()->create([
+            'user_id' => $user->id, 'source_system' => 'cch', 'external_practice_id' => null,
+            'phone' => null, 'address' => null,
+        ]);
+        $this->fakeCarecloud($this->carecloudPayload([
+            'practices' => [['id' => '77b81aa8', 'name' => 'CareCloud Clinic', 'user_name' => 'u1'], ['id' => 'other1', 'name' => 'Nephrology Assoc', 'user_name' => 'u2']],
+        ]));
+
+        $this->carecloudLogin()
+            ->set('pickedPracticeId', 'other1')
+            ->call('choosePractice');
+
+        $practice->refresh();
+        $this->assertSame('other1', $practice->external_practice_id);
+        $this->assertNull($practice->phone);
+        $this->assertNull($practice->address);
     }
 
     public function test_the_pending_multi_practice_login_is_not_kept_in_the_session(): void

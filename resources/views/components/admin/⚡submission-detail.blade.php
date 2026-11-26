@@ -560,7 +560,9 @@ new class extends Component
         // contrast, are dispatched independently as soon as their source upload finishes
         // processing, so a Pending status on those really does mean "generating."
         $documentPending = $this->documentsForReview->contains(function (GeneratedDocument $d) {
-            if (! in_array($d->status, [DocumentStatus::Pending, DocumentStatus::Generating], true)) {
+            // Manual-upload-only reports stay Pending until an admin uploads them; nothing is generating.
+            if ($d->document_type->isManualUploadOnly()
+                || ! in_array($d->status, [DocumentStatus::Pending, DocumentStatus::Generating], true)) {
                 return false;
             }
 
@@ -586,16 +588,24 @@ new class extends Component
         }
 
         $log = ActivityLog::where('user_id', $order->user_id)
-            ->whereIn('event_type', ['lms.provisioned', 'lms.failed'])
+            ->whereIn('event_type', ['lms.provisioned', 'lms.failed', 'lms.suspended', 'lms.reactivated', 'lms.sync_failed'])
             ->latest('id')
             ->first();
 
         if ($log === null) {
-            return ['state' => 'none', 'label' => 'Not provisioned', 'detail' => 'Runs automatically when the client submits their intake.'];
+            return ['state' => 'none', 'label' => 'Not provisioned', 'detail' => 'Runs automatically when the order is placed.'];
         }
 
-        if ($log->event_type === 'lms.failed') {
+        if (in_array($log->event_type, ['lms.failed', 'lms.sync_failed'], true)) {
             return ['state' => 'failed', 'label' => 'Failed', 'detail' => $log->description];
+        }
+
+        if ($log->event_type === 'lms.suspended') {
+            return ['state' => 'none', 'label' => 'Access off', 'detail' => $log->description];
+        }
+
+        if ($log->event_type === 'lms.reactivated') {
+            return ['state' => 'ok', 'label' => 'Provisioned', 'detail' => $log->description];
         }
 
         $failedCourses = $log->metadata['failed_course_ids'] ?? [];
@@ -617,6 +627,7 @@ new class extends Component
 
         try {
             ProvisionLmsAccount::dispatchSync($order->user, $address);
+            $order->refresh();
             $this->dispatch('toast', message: 'LMS access provisioned.', type: 'success');
         } catch (Throwable $e) {
             $this->dispatch('toast', message: 'LMS provisioning failed — see the card for details.', type: 'error');
@@ -1082,6 +1093,11 @@ new class extends Component
             ->where('order_id', $submission->order_id)
             ->firstOrFail();
 
+        if ($document->document_type->isManualUploadOnly()
+            && $deliverySource !== DocumentDeliverySource::Custom) {
+            return;
+        }
+
         if ($deliverySource === DocumentDeliverySource::Custom && ! $document->hasCustomDocument()) {
             return;
         }
@@ -1187,6 +1203,7 @@ new class extends Component
         </div>
     @endif
 
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 items-stretch">
     <div class="bg-white border border-empower-border rounded-[1.25rem] shadow-[0_18px_50px_rgba(10,32,55,0.08)] p-5">
         <div class="flex flex-wrap items-start justify-between gap-3 mb-4">
             <div>
@@ -1224,19 +1241,9 @@ new class extends Component
         @endif
     </div>
 
-    @if($submission->status === IntakeSubmissionStatus::Submitted)
-        <div class="rounded-xl border border-[#9ed3e9] bg-[#eef6fb] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-            <div>
-                <p class="text-sm font-semibold text-navy">Review hasn't started yet</p>
-                <p class="text-xs text-empower-muted">Document generation for this submission's manuals only begins once you mark it as under review.</p>
-            </div>
-            <button wire:click="startReview" wire:target="startReview" wire:loading.attr="disabled" wire:target="startReview"
-                class="inline-flex items-center gap-1.5 rounded-lg bg-[#2299dd] px-5 py-2 text-sm font-bold text-white hover:bg-[#087fa9] transition-colors whitespace-nowrap">
-                <span wire:loading.remove wire:target="startReview">Mark as Under Review</span>
-                <span wire:loading.inline-flex wire:target="startReview" class="inline-flex items-center gap-1.5"><x-spinner class="h-3.5 w-3.5" /> Updating…</span>
-            </button>
-        </div>
-    @endif
+    {{-- Once a submission is submitted it is automatically moved to "under review" by finalizeIntake()
+         (client) / submitUploads() (admin test uploads), which kicks off the AI document generation —
+         so there is no manual "Mark as Under Review" step for admins to take anymore. --}}
 
     <div data-tour="uploads" class="bg-white border border-empower-border rounded-[1.25rem] shadow-[0_18px_50px_rgba(10,32,55,0.08)] p-5">
         <h3 class="text-sm font-semibold text-navy mb-3">Uploaded Forms</h3>
@@ -1260,6 +1267,7 @@ new class extends Component
             <p class="text-sm text-empower-muted italic">No files uploaded.</p>
         @endforelse
     </div>
+    </div>
 
     @if($this->lmsStatus)
     @php
@@ -1273,6 +1281,12 @@ new class extends Component
                 <span class="inline-flex rounded-full px-2.5 py-0.5 text-[0.68rem] font-extrabold uppercase tracking-wider {{ $lmsPill }}">{{ $lms['label'] }}</span>
             </div>
             <p class="mt-1 text-xs text-empower-muted">{{ $lms['detail'] }}</p>
+            @php
+            $lmsProvisionedAt = $this->submission->order->lms_provisioned_at;
+            @endphp
+            <p class="mt-1 text-xs text-empower-muted" data-order-lms-provisioned>
+                This order: {{ $lmsProvisionedAt ? 'provisioned '.$lmsProvisionedAt->format('M j, Y g:i A') : 'not provisioned yet' }}
+            </p>
         </div>
         <button type="button" wire:click="provisionLms" wire:loading.attr="disabled" wire:target="provisionLms"
             class="rounded-lg border border-empower-border px-4 py-2 text-xs font-bold text-navy hover:bg-page transition-colors disabled:opacity-60">
@@ -1495,6 +1509,20 @@ new class extends Component
             </div>
             <p class="text-xs text-empower-muted mb-4">Every document this package includes, with its current generation status. Policy-driven manuals generate once the submission is approved. If a document fails or takes too long to generate, upload a corrected file below and choose which version to deliver, then use Approve/Reject below to finalize the whole submission.</p>
 
+            <div class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-empower-border bg-page px-4 py-3">
+                <p class="text-sm font-semibold text-empower-text">Compliance Hotline Poster</p>
+                <a href="{{ asset('compliance%20hotline%20poster_empower.pdf') }}" download="compliance-hotline-poster.pdf"
+                    class="inline-flex items-center gap-2 rounded-lg border border-empower-border bg-white px-3 py-2 text-xs font-bold text-navy hover:bg-page transition-colors">
+                    <svg class="h-4 w-4 text-red-600" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                        <path d="M6 2h9l5 5v15H6V2Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+                        <path d="M15 2v5h5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+                        <path d="M8 16h8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+                        <path d="M8 18h6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+                    </svg>
+                    Download PDF
+                </a>
+            </div>
+
             @if($this->isGenerating)
                 <div class="mb-4 flex items-center gap-2 text-xs font-semibold text-empower-text bg-page border border-empower-border rounded-xl px-3 py-2">
                     <x-spinner class="h-3.5 w-3.5 text-accent" />
@@ -1502,12 +1530,16 @@ new class extends Component
                 </div>
             @endif
 
-            <div class="space-y-4">
-                @forelse($this->documentsForReview as $document)
+            @php $documentsForReview = $this->documentsForReview; @endphp
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                @forelse($documentsForReview as $document)
                     @php
+                        $manualUploadOnly = $document->document_type->isManualUploadOnly();
                         $badge = match(true) {
                             $document->is_stale => ['Outdated', 'bg-[#fde2e2] text-[#a53b3b]'],
                             $document->isApproved() => ['Approved', 'bg-[#dff7f0] text-[#0f7a4f]'],
+                            $manualUploadOnly && ! $document->hasCustomDocument() => ['Awaiting Upload', 'bg-[#fff3cd] text-[#9a6700]'],
+                            $manualUploadOnly => ['Pending Review', 'bg-[#eef6fb] text-empower-muted'],
                             $document->status === DocumentStatus::Completed => ['Pending Review', 'bg-[#eef6fb] text-empower-muted'],
                             $document->status === DocumentStatus::Failed => ['Failed', 'bg-[#fde2e2] text-[#a53b3b]'],
                             $document->status === DocumentStatus::Pending => ['Not Started', 'bg-[#edf2f7] text-empower-muted'],
@@ -1518,26 +1550,29 @@ new class extends Component
                         // A document can only be checked into a box while it's awaiting a decision —
                         // once approved or marked outdated, the boxes go read-only (see below).
                         $reviewable = ! $document->isApproved() && ! $document->is_stale;
-                        $aiSelected = $reviewable && $document->delivery_source === DocumentDeliverySource::AiGenerated;
+                        $aiSelected = ! $manualUploadOnly && $reviewable && $document->delivery_source === DocumentDeliverySource::AiGenerated;
                         $customSelected = $reviewable && $document->delivery_source === DocumentDeliverySource::Custom;
                     @endphp
-                    <div class="rounded-xl border border-empower-border p-4">
+                    <div @class([
+                        'rounded-xl border border-empower-border p-4',
+                        'md:col-span-2 md:w-[calc(50%-0.5rem)] md:justify-self-center' => $loop->last && $documentsForReview->count() % 2 === 1,
+                    ])>
                         <div class="flex flex-wrap items-start justify-between gap-3 mb-2">
                             <div>
                                 <p class="text-sm font-semibold text-empower-text">
                                     {{ $document->intakeUpload?->document_category === 'employee_manual' ? 'Employee manual (reviewed)' : $document->document_type->label() }}{{ $document->oshaLocation ? ' — '.$document->oshaLocation->name : '' }}{{ $document->intakeUpload ? ' — '.$document->intakeUpload->original_filename : '' }}
                                 </p>
                                 @if($document->isApproved())
-                                    <p class="text-xs text-empower-muted">Approved by {{ $document->reviewedBy?->name ?? 'admin' }} &middot; {{ $document->reviewed_at->format('M j, Y') }} &middot; delivered the {{ $document->delivery_source === DocumentDeliverySource::Custom ? 'custom' : 'AI-generated' }} file</p>
-                                @elseif($document->extractionFailed && ! $document->hasCustomDocument())
+                                    <p class="text-xs text-empower-muted">Approved by {{ $document->reviewedBy?->name ?? 'admin' }} &middot; {{ $document->reviewed_at->format('M j, Y') }}@unless($manualUploadOnly) &middot; delivered the {{ $document->delivery_source === DocumentDeliverySource::Custom ? 'custom' : 'AI-generated' }} file @endunless</p>
+                                @elseif(! $manualUploadOnly && $document->extractionFailed && ! $document->hasCustomDocument())
                                     <p class="text-xs text-[#a53b3b]">The AI extraction for this {{ $document->document_type->label() }} is failed. You should regenerate or custom upload your file</p>
-                                @elseif($document->status === DocumentStatus::Failed && $document->hasCustomDocument())
+                                @elseif(! $manualUploadOnly && $document->status === DocumentStatus::Failed && $document->hasCustomDocument())
                                     <p class="text-xs text-[#9a6700]">AI generation failed — a custom file will be delivered instead.</p>
-                                @elseif($document->status === DocumentStatus::Failed)
+                                @elseif(! $manualUploadOnly && $document->status === DocumentStatus::Failed)
                                     <p class="text-xs text-[#a53b3b]">AI generation failed{{ $document->failure_reason ? ': '.$document->failure_reason : '.' }} Upload a custom file below to deliver this document.</p>
-                                @elseif(in_array($document->status, [DocumentStatus::Pending, DocumentStatus::Generating], true) && ! $document->hasCustomDocument())
+                                @elseif(! $manualUploadOnly && in_array($document->status, [DocumentStatus::Pending, DocumentStatus::Generating], true) && ! $document->hasCustomDocument())
                                     @if($document->intake_upload_id === null && $document->osha_location_id === null && $this->submission->status === IntakeSubmissionStatus::Submitted)
-                                        <p class="text-xs text-empower-muted">Generation hasn't started yet — click "Mark as Under Review" below to begin.</p>
+                                        <p class="text-xs text-empower-muted">Generation hasn't started yet — it kicks off automatically as soon as the submission is under review.</p>
                                     @else
                                         <p class="text-xs text-empower-muted">Waiting on AI generation{{ $document->created_at ? ' since '.$document->created_at->diffForHumans() : '' }}. Taking too long? Upload a custom file below instead.</p>
                                     @endif
@@ -1554,14 +1589,15 @@ new class extends Component
                                 @endif
                                 <button type="button" x-on:click="confirmAction = 'deleteDocument'; confirmDocumentId = {{ $document->id }}"
                                     title="Delete" aria-label="Delete" class="inline-flex items-center p-1 rounded hover:bg-page text-red-600"><svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M14.74 9l-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 01-2.244 2.077H8.084a2.25 2.25 0 01-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 00-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 013.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 00-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 00-7.5 0"/></svg></button>
-                                @if($document->extractionFailed && $document->sourceUploadId)
+                                @if(! $manualUploadOnly && $document->extractionFailed && $document->sourceUploadId)
                                     <button type="button" x-on:click="confirmAction = 'regenerateExtraction'; confirmDocumentId = {{ $document->id }}"
                                         class="text-xs font-bold text-[#0b9ed0] hover:underline">Regenerate</button>
                                 @endif
                             </div>
                         </div>
 
-                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div @class(['grid grid-cols-1 gap-3', 'sm:grid-cols-2' => ! $manualUploadOnly])>
+                            @unless($manualUploadOnly)
                             <div class="rounded-lg border {{ $aiSelected ? 'border-accent ring-1 ring-accent' : 'border-empower-border' }} bg-[#f9fcff] p-3">
                                 @if($reviewable && ($document->pdf_storage_path || $document->docx_storage_path))
                                     <label class="flex items-center gap-2 cursor-pointer mb-2">
@@ -1577,19 +1613,20 @@ new class extends Component
                                     <p class="text-xs text-empower-muted">Not yet generated.</p>
                                 @endif
                             </div>
+                            @endunless
 
                             <div class="rounded-lg border {{ $customSelected ? 'border-accent ring-1 ring-accent' : 'border-empower-border' }} bg-[#f9fcff] p-3">
-                                @if($reviewable && $document->hasCustomDocument())
+                                @if($reviewable && $document->hasCustomDocument() && ! $manualUploadOnly)
                                     <label class="flex items-center gap-2 cursor-pointer mb-2">
                                         <input type="checkbox" wire:click="setDeliverySource({{ $document->id }}, 'custom')" @checked($customSelected) class="h-4 w-4 rounded border-empower-border text-accent focus:ring-accent">
-                                        <span class="text-[0.65rem] font-extrabold uppercase tracking-wider text-empower-muted">Custom File</span>
+                                        <span class="text-[0.65rem] font-extrabold uppercase tracking-wider text-empower-muted">{{ $manualUploadOnly ? 'Manual File Upload' : 'Custom File' }}</span>
                                     </label>
                                 @else
-                                    <p class="text-[0.65rem] font-extrabold uppercase tracking-wider text-empower-muted mb-2">Custom File</p>
+                                    <p class="text-[0.65rem] font-extrabold uppercase tracking-wider text-empower-muted mb-2">{{ $manualUploadOnly ? 'Manual File Upload' : 'Custom File' }}</p>
                                 @endif
                                 @if($document->hasCustomDocument())
                                     <div class="flex items-center gap-3 mb-2">
-                                        <a href="{{ route('admin.generated-documents.download', ['document' => $document->id, 'source' => 'custom']) }}" class="text-xs font-bold text-[#0b9ed0] hover:underline">Download Custom File</a>
+                                        <a href="{{ route('admin.generated-documents.download', ['document' => $document->id, 'source' => 'custom']) }}" class="text-xs font-bold text-[#0b9ed0] hover:underline">{{ $manualUploadOnly ? 'Download Manual File' : 'Download Custom File' }}</a>
                                         @if($reviewable)
                                             <button type="button" x-on:click="confirmAction = 'deleteCustom'; confirmDocumentId = {{ $document->id }}"
                                                 class="text-xs font-bold text-red-600 hover:underline">
@@ -1608,7 +1645,7 @@ new class extends Component
                                     </div>
                                     @error("customDocumentFiles.{$document->id}") <p class="mt-1 text-xs text-red-600">{{ $message }}</p> @enderror
                                 @elseif(! $document->hasCustomDocument())
-                                    <p class="text-xs text-empower-muted">No custom file uploaded.</p>
+                                    <p class="text-xs text-empower-muted">{{ $manualUploadOnly ? 'No manual file uploaded.' : 'No custom file uploaded.' }}</p>
                                 @endif
                             </div>
                         </div>

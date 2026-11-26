@@ -1,11 +1,15 @@
 <?php
 
 use App\Enums\OrderStatus;
+use App\Http\Controllers\AccountActivityExportController;
 use App\Http\Controllers\Admin\GeneratedDocumentDownloadController;
 use App\Http\Controllers\Admin\IntakeUploadDownloadController;
 use App\Http\Controllers\Auth\AuthController;
+use App\Http\Controllers\CareCloudMsaController;
 use App\Http\Controllers\DocumentDownloadController;
 use App\Http\Controllers\IntakeAnswersDownloadController;
+use App\Http\Controllers\OidcController;
+use App\Http\Controllers\PaymentReceiptController;
 use App\Http\Controllers\ReceiptController;
 use App\Http\Controllers\SsoController;
 use App\Models\DiscountCode;
@@ -49,8 +53,9 @@ Route::get('/contact', function (Request $request) {
 })->name('contact');
 
 // Auth
-Route::get('/login', fn () => view('auth.login'))->name('login');
-Route::get('/register', function (Request $request) {
+// The package chosen at checkout survives a detour through log in / sign up / forgot password: after
+// signing in, the login form sends the client back to the portal with it.
+$rememberIntendedPackage = function (Request $request): void {
     if ($request->filled('package')) {
         session(['intended_package' => $request->query('package')]);
     }
@@ -63,10 +68,23 @@ Route::get('/register', function (Request $request) {
     if ($providers !== false && $providers >= 0 && $providers <= 9999) {
         session(['intended_billable_providers' => $providers]);
     }
+};
+
+Route::get('/login', function (Request $request) use ($rememberIntendedPackage) {
+    $rememberIntendedPackage($request);
+
+    return view('auth.login');
+})->name('login');
+Route::get('/register', function (Request $request) use ($rememberIntendedPackage) {
+    $rememberIntendedPackage($request);
 
     return view('auth.register');
 })->name('register');
-Route::get('/forgot-password', fn () => view('auth.forgot-password'))->name('password.request');
+Route::get('/forgot-password', function (Request $request) use ($rememberIntendedPackage) {
+    $rememberIntendedPackage($request);
+
+    return view('auth.forgot-password');
+})->name('password.request');
 Route::get('/reset-password/{token}', fn (string $token) => view('auth.reset-password', ['token' => $token]))->name('password.reset');
 Route::post('/logout', [AuthController::class, 'logout'])->name('logout')->middleware('auth');
 
@@ -74,10 +92,23 @@ Route::post('/logout', [AuthController::class, 'logout'])->name('logout')->middl
 // paying for a package in Step 1, matching the marketplace's combined signup + payment flow.
 Route::get('/portal', fn () => view('portal'))->name('portal');
 
+// The checkout's "Read the CareCloud MSA" link: records that the MSA was opened (required before
+// the Terms & Conditions can be accepted), then redirects to it. Guest-accessible, like checkout.
+Route::get('/carecloud-msa', CareCloudMsaController::class)->name('carecloud.msa');
+
 // SSO — browser-facing half of the token handoff issued by Api\SsoController::issueToken(). Lives
 // here (not routes/api.php) because logging in needs the session/cookie middleware the api group
 // doesn't have.
 Route::get('/sso/consume/{token}', [SsoController::class, 'consume'])->name('sso.consume');
+
+// Empower LMS single sign-on: Marketplace is the OpenID Connect provider for Moodle (config/oidc.php).
+Route::get('/.well-known/openid-configuration', [OidcController::class, 'discovery'])->name('oidc.discovery');
+Route::get('/oidc/jwks', [OidcController::class, 'jwks'])->name('oidc.jwks');
+Route::get('/oauth/authorize', [OidcController::class, 'authorize'])->name('oidc.authorize');
+Route::post('/oauth/token', [OidcController::class, 'token'])->name('oidc.token')->middleware('throttle:60,1');
+Route::match(['get', 'post'], '/oauth/userinfo', [OidcController::class, 'userinfo'])->name('oidc.userinfo');
+Route::get('/oidc/logout', [OidcController::class, 'logout'])->name('oidc.logout');
+Route::get('/lms/launch', [OidcController::class, 'launch'])->name('lms.launch')->middleware('auth');
 
 // Swagger UI for partner developers integrating the SSO API — reads public/openapi/sso.yaml.
 Route::get('/api/docs', fn () => view('docs.sso-api'))->name('api.docs');
@@ -97,8 +128,16 @@ Route::middleware('auth')->group(function () {
     })->name('orders.order-form');
     Route::get('/intake-submissions/{submission}/answers', [IntakeAnswersDownloadController::class, 'show'])
         ->name('intake-submissions.answers');
-    Route::get('/account/change-password', fn () => view('account.change-password'))
+    Route::get('/account', fn () => view('account.index'))->name('account');
+    // Changing the password now lives in My Account's "Sign-in & security" section.
+    Route::get('/account/change-password', fn () => redirect()->to(route('account').'#security'))
         ->name('password.edit');
+    Route::get('/payments/{paymentLog}/receipt', [PaymentReceiptController::class, 'show'])
+        ->name('payments.receipt');
+    // My Account › Activity Log › Export CSV / Export PDF (the list as currently filtered).
+    Route::get('/account/activity/export/{format}', AccountActivityExportController::class)
+        ->whereIn('format', ['csv', 'pdf'])
+        ->name('account.activity.export');
 });
 
 // Admin panel

@@ -1,13 +1,16 @@
 <?php
 
+use App\Enums\AdminEmail;
 use App\Enums\AiExtractionStatus;
 use App\Enums\BillingCycle;
+use App\Enums\CardBrand;
 use App\Enums\DiscountType;
 use App\Enums\DocumentStatus;
 use App\Enums\DocumentType;
 use App\Enums\IntakeSubmissionStatus;
 use App\Enums\IntakeUploadType;
 use App\Enums\OrderStatus;
+use App\Http\Controllers\CareCloudMsaController;
 use App\Enums\PaymentStatus;
 use App\Enums\UserRole;
 use App\Exceptions\EmpowerPaymentApiException;
@@ -90,6 +93,27 @@ new class extends Component
 
     public string $accountEmail = '';
 
+    /** Checkout email that already belongs to an account: never a second account (spec §5). */
+    public const EMAIL_TAKEN = 'An account with this email already exists.';
+
+    /**
+     * Log in / forgot password links for an email that's already registered. They carry the chosen
+     * package, cycle and provider count, so after signing in the client lands back on this checkout.
+     *
+     * @return array{login: string, reset: string}
+     */
+    public function existingAccountLinks(): array
+    {
+        $query = array_filter([
+            'email' => $this->accountEmail,
+            'package' => $this->selectedPackage?->slug,
+            'billing_cycle' => $this->currentBillingCycle()->value,
+            'billable_providers' => $this->billableProviders ?: null,
+        ]);
+
+        return ['login' => route('login', $query), 'reset' => route('password.request', $query)];
+    }
+
     // Set only when pay()/payFreeTrial() creates a guest account in the current request, so the
     // Step 1 "Account Information" summary can announce it once. Deliberately not restored by
     // mount(), so it clears itself on the next page load instead of persisting for the life of
@@ -105,6 +129,10 @@ new class extends Component
     // so Step 4 can show its "sending/uploading/queuing" transition once instead of replaying it
     // every time the client revisits an already-submitted Step 4.
     public bool $justSubmitted = false;
+
+    /** "Congratulations! Your profile has been approved. Thank you for choosing the … Plan." —
+     *  the plan name(s), set the first time the client sees the Dashboard after approval. */
+    public ?string $approvalWelcomePlan = null;
 
     // Reply drafts for an open reviewer question, keyed by intake_submission id.
     public array $reviewerReplyText = [];
@@ -224,11 +252,28 @@ new class extends Component
     public function incrementProviders(): void
     {
         $this->billableProviders = min(9999, $this->billableProviders + 1);
+        $this->rememberCheckoutChoice();
     }
 
     public function decrementProviders(): void
     {
         $this->billableProviders = max(0, $this->billableProviders - 1);
+        $this->rememberCheckoutChoice();
+    }
+
+    /** Keeps the package, billing cycle and provider count picked at checkout in the session, so
+     *  signing in part-way (e.g. with talkEHR or CareCloud) lands back on checkout with them filled in. */
+    private function rememberCheckoutChoice(): void
+    {
+        if ($this->step !== 1) {
+            return;
+        }
+
+        session(array_filter([
+            'intended_package' => $this->selectedPackageId ? Package::whereKey($this->selectedPackageId)->value('slug') : null,
+            'intended_billing_cycle' => $this->billingCycle,
+            'intended_billable_providers' => $this->billableProviders,
+        ], fn ($value) => $value !== null));
     }
 
     #[Computed]
@@ -918,6 +963,17 @@ new class extends Component
         return session('sso_active_practice.id') ?? auth()->user()->practice?->external_practice_id;
     }
 
+    /** The name of that same practice, saved on the order so admins see it (the partner only gives
+     *  us the name at sign-in, it isn't stored anywhere else for practices other than the user's own). */
+    private function activeExternalPracticeName(): ?string
+    {
+        if (session('sso_active_practice.id') !== null) {
+            return session('sso_active_practice.name') ?: null;
+        }
+
+        return auth()->user()->practice?->external_practice_id !== null ? (auth()->user()->practice->name ?: null) : null;
+    }
+
     public function signUpForUpdates(): void
     {
         $this->validate(['updatesEmail' => 'required|email:rfc,filter|max:255'], [], ['updatesEmail' => 'email']);
@@ -992,6 +1048,11 @@ new class extends Component
 
     public function canReach(int $step): bool
     {
+        // Once approved, the intake is closed: only the Dashboard is left.
+        if ($this->completedMilestone >= 4) {
+            return $step === 5;
+        }
+
         return match ($step) {
             1 => true,
             2 => $this->completedMilestone >= 1,
@@ -1020,7 +1081,8 @@ new class extends Component
     {
         $user = auth()->user();
 
-        $queryProviders = request()->query('billable_providers');
+        // From the link (pricing quiz, sign-in redirect), else what was entered before signing in.
+        $queryProviders = request()->query('billable_providers') ?? session('intended_billable_providers');
         $requestedProviders = is_scalar($queryProviders)
             ? filter_var($queryProviders, FILTER_VALIDATE_INT)
             : false;
@@ -1049,6 +1111,11 @@ new class extends Component
             // No package chosen yet (e.g. they just signed in): leave it empty so Step 1 asks them to
             // pick one on the pricing page, instead of silently defaulting to the cheapest tier.
             $this->selectedPackageId = $resolvedId;
+
+            // Kept so signing in from here (instead of checking out as a new account) returns to it.
+            if ($resolvedId) {
+                $this->rememberCheckoutChoice();
+            }
 
             return;
         }
@@ -1151,6 +1218,38 @@ new class extends Component
         }
 
         $this->step = 5;
+        $this->welcomeApprovedClient();
+    }
+
+    /** Shows the approval message once: the first time the Dashboard opens after every order in
+     *  the batch is approved. Remembered per submission, so later visits don't repeat it. */
+    private function welcomeApprovedClient(): void
+    {
+        if ($this->completedMilestone < 4) {
+            return;
+        }
+
+        $submissions = $this->batchOrders->map(fn ($o) => $o->intakeSubmission)->filter();
+
+        if ($submissions->every(fn ($s) => $s->approval_welcome_shown_at !== null)) {
+            return;
+        }
+
+        $plans = $this->batchOrders
+            ->map(fn ($o) => $o->package ? Str::of($o->package->tier()->label())->replaceLast(' Compliance', '')->toString() : null)
+            ->filter()->unique()->values();
+
+        $this->approvalWelcomePlan = $plans->isEmpty()
+            ? 'your plan'
+            : 'the '.$plans->join(', ', ' and ').' Plan'.($plans->count() > 1 ? 's' : '');
+
+        IntakeSubmission::whereKey($submissions->pluck('id'))->whereNull('approval_welcome_shown_at')
+            ->update(['approval_welcome_shown_at' => now()]);
+    }
+
+    public function dismissApprovalWelcome(): void
+    {
+        $this->approvalWelcomePlan = null;
     }
 
     public function goToStep(int $step): void
@@ -1543,9 +1642,35 @@ new class extends Component
     {
         return [
             'accountName.regex' => 'Please enter a valid name using letters only.',
+            // The markup turns this one into "Log in" / "reset your password" links (spec §5).
+            'accountEmail.unique' => self::EMAIL_TAKEN,
             'cardName.regex' => 'Please enter a valid name using letters only.',
             'termsAccepted.accepted' => 'Please agree to the Terms & Conditions before completing payment.',
         ];
+    }
+
+    /**
+     * The Terms & Conditions box must be ticked, and the Terms & Conditions must have been opened
+     * first: the popup's "Read the Terms & Conditions" link goes through route('carecloud.msa'),
+     * which records that in the session before redirecting to the document. Checked here too, so skipping the popup
+     * (or calling pay() directly) can't get around it.
+     */
+    private function validateTermsAcceptance(bool $termsAccepted): void
+    {
+        $validator = Validator::make(compact('termsAccepted'), ['termsAccepted' => 'accepted'], $this->messages())
+            ->after(function ($validator) {
+                if ($validator->errors()->isEmpty() && ! session()->has(CareCloudMsaController::SESSION_KEY)) {
+                    $validator->errors()->add('termsAccepted', 'Please open and review the Terms & Conditions before agreeing to them.');
+                }
+            });
+
+        try {
+            $validator->validate();
+        } catch (ValidationException $e) {
+            $this->cardErrors = array_merge($this->cardErrors, $e->validator->errors()->messages());
+
+            throw $e;
+        }
     }
 
     public function updated(string $property): void
@@ -1559,6 +1684,10 @@ new class extends Component
             && $this->billingCycle === BillingCycle::Monthly->value
             && ! Package::find($this->selectedPackageId)?->hasMonthlyPricing()) {
             $this->billingCycle = BillingCycle::Annual->value;
+        }
+
+        if (in_array($property, ['selectedPackageId', 'billingCycle', 'billableProviders'], true)) {
+            $this->rememberCheckoutChoice();
         }
 
         if (in_array($property, $paymentFields, true)) {
@@ -1674,6 +1803,51 @@ new class extends Component
         return $cycle;
     }
 
+    /** Gap 1 (lms-enrollment-plan.md): creates the client's LMS account and enrols the courses as
+     *  soon as an order with an LMS package is placed: card payment, free trial or CCH/talkEHR
+     *  order form (Casey, 2026-11-23). The state course comes from the practice address, else the
+     *  billing state. Also re-run at intake submission; repeating it never duplicates anything.
+     *  $perOrder: run once per order ID (order placement). The intake re-run passes false so it
+     *  always runs and can add the practice's state course.
+     *  @param  iterable<int, Order>  $orders */
+    private function provisionLms(iterable $orders, bool $perOrder = true, ?string $welcomePassword = null): void
+    {
+        $orders = collect($orders);
+
+        if (! $orders->contains(fn (Order $order) => $order->package?->includesLmsAccess())) {
+            return;
+        }
+
+        $user = auth()->user();
+        $address = $user->practice?->address
+            ?: $orders->map(fn (Order $order) => $order->billing_address['state'] ?? null)->filter()->first();
+
+        $orderIds = $perOrder
+            ? $orders->filter(fn (Order $order) => $order->package?->includesLmsAccess())->pluck('id')->values()->all()
+            : [];
+
+        ProvisionLmsAccount::dispatch($user, $address, $orderIds, $welcomePassword);
+    }
+
+    /** A new sign-up's welcome email (gap 2, spec §4). Without an LMS package it's sent now. With
+     *  one it waits for the LMS account, so the client gets one email with the "Go to LMS" part:
+     *  returns the password for provisionLms() to hand to the provisioning job.
+     *  @param  \Illuminate\Support\Collection<int, Package>  $packages */
+    private function sendWelcomeUnlessLms(User $user, string $password, \Illuminate\Support\Collection $packages): ?string
+    {
+        if ($packages->contains(fn (Package $package) => $package->includesLmsAccess())) {
+            return $password;
+        }
+
+        try {
+            Mail::to($user->email)->queue(new WelcomeCredentialsMail($user, $password));
+        } catch (\Throwable $e) {
+            report($e);
+        }
+
+        return null;
+    }
+
     public function continuePartnerCheckout(): void
     {
         abort_unless($this->isSsoClient(), 403);
@@ -1725,6 +1899,7 @@ new class extends Component
         $order = Order::create([
             'user_id' => $user->id,
             'external_practice_id' => $this->activeExternalPracticeId(),
+            'external_practice_name' => $this->activeExternalPracticeName(),
             'package_id' => $package->id,
             'checkout_batch_id' => (string) Str::ulid(),
             'status' => OrderStatus::Paid,
@@ -1744,6 +1919,9 @@ new class extends Component
         );
 
         app(FinanceOrderForms::class)->sendNewOrder($order);
+
+        // The order form counts as confirmed, the same as a card payment (Casey, 2026-11-23).
+        $this->provisionLms([$order->setRelation('package', $package)]);
 
         $this->orderIds = [$order->id];
         $this->dashboardOrderId = $order->id;
@@ -1769,13 +1947,7 @@ new class extends Component
         // Checked separately from the fields above: the popup that sets this can only ever be
         // reached after validateBillingAndCardFields() already passed once, so a failure here
         // only happens via a bypass attempt (e.g. calling pay() directly, skipping the popup).
-        try {
-            Validator::make(compact('termsAccepted'), ['termsAccepted' => 'accepted'], $this->messages())->validate();
-        } catch (ValidationException $e) {
-            $this->cardErrors = array_merge($this->cardErrors, $e->validator->errors()->messages());
-
-            throw $e;
-        }
+        $this->validateTermsAcceptance($termsAccepted);
 
         $packages = Package::whereIn('id', array_filter([$this->selectedPackageId]))->get();
 
@@ -1877,6 +2049,8 @@ new class extends Component
 
         // Charge succeeded — only now do we create an account or any orders, so a decline never
         // leaves behind an orphaned guest account.
+        $welcomePassword = null;
+
         if (auth()->guest()) {
             $generatedPassword = Str::password(16);
 
@@ -1885,6 +2059,8 @@ new class extends Component
                 'email' => $this->accountEmail,
                 'password' => $generatedPassword,
                 'role' => UserRole::Client,
+                // Emailed in the welcome message, so it must be changed at first login (spec §4).
+                'must_change_password' => true,
             ]);
 
             Practice::create([
@@ -1892,11 +2068,7 @@ new class extends Component
                 'name' => '',
             ]);
 
-            try {
-                Mail::to($user->email)->queue(new WelcomeCredentialsMail($user, $generatedPassword));
-            } catch (\Throwable $e) {
-                report($e);
-            }
+            $welcomePassword = $this->sendWelcomeUnlessLms($user, $generatedPassword, $packages);
 
             Auth::login($user);
             $this->newAccountEmail = $user->email;
@@ -1915,6 +2087,7 @@ new class extends Component
 
         $batchId = (string) Str::ulid();
         $orderIds = [];
+        $placedOrders = [];
 
         foreach ($packages as $package) {
             $packagePrice = ($package->priceForCycle($cycle) ?? 0.0) * $providers;
@@ -1923,6 +2096,7 @@ new class extends Component
             $order = Order::create([
                 'user_id' => auth()->id(),
                 'external_practice_id' => $this->activeExternalPracticeId(),
+                'external_practice_name' => $this->activeExternalPracticeName(),
                 'package_id' => $package->id,
                 'checkout_batch_id' => $batchId,
                 'status' => OrderStatus::Paid,
@@ -1945,6 +2119,8 @@ new class extends Component
                     'card_expiry_month' => (int) $expMonth,
                     'card_expiry_year' => (int) ('20'.$expYear),
                     'card_last_four' => $tokenizeResult['lastFour'],
+                    'card_brand' => CardBrand::fromNumber($tokenizeResult['firstSix'] ?? $cardNumber),
+                    'card_holder_name' => trim($cardName),
                     'mtbc_reference_number' => $tokenizeResult['referenceNumber'],
                 ] : []),
             ]);
@@ -1975,7 +2151,7 @@ new class extends Component
 
             $admins = User::where('role', UserRole::Admin)->get();
 
-            $admins->each(function (User $admin) use ($order) {
+            $admins->filter(fn (User $admin) => $admin->wantsEmail(AdminEmail::Payments))->each(function (User $admin) use ($order) {
                 try {
                     Mail::to($admin->email)->queue(new AdminPaymentReceivedMail($order));
                 } catch (\Throwable $e) {
@@ -1998,7 +2174,10 @@ new class extends Component
             app(FinanceOrderForms::class)->sendNewOrder($order);
 
             $orderIds[] = $order->id;
+            $placedOrders[] = $order->setRelation('package', $package);
         }
+
+        $this->provisionLms($placedOrders, welcomePassword: $welcomePassword);
 
         $discountCode?->increment('used_count');
         $this->appliedDiscountCodeId = null;
@@ -2040,13 +2219,7 @@ new class extends Component
 
         $this->validateBillingAndCardFields($cardName, $cardNumber, $cardExpiry, $cardCvc);
 
-        try {
-            Validator::make(compact('termsAccepted'), ['termsAccepted' => 'accepted'], $this->messages())->validate();
-        } catch (ValidationException $e) {
-            $this->cardErrors = array_merge($this->cardErrors, $e->validator->errors()->messages());
-
-            throw $e;
-        }
+        $this->validateTermsAcceptance($termsAccepted);
 
         $package = $this->selectedPackageId ? Package::find($this->selectedPackageId) : null;
 
@@ -2099,6 +2272,8 @@ new class extends Component
         }
 
         // Tokenize succeeded — only now do we create an account or any orders, same as pay().
+        $welcomePassword = null;
+
         if (auth()->guest()) {
             $generatedPassword = Str::password(16);
 
@@ -2107,6 +2282,8 @@ new class extends Component
                 'email' => $this->accountEmail,
                 'password' => $generatedPassword,
                 'role' => UserRole::Client,
+                // Emailed in the welcome message, so it must be changed at first login (spec §4).
+                'must_change_password' => true,
             ]);
 
             Practice::create([
@@ -2114,11 +2291,7 @@ new class extends Component
                 'name' => '',
             ]);
 
-            try {
-                Mail::to($user->email)->queue(new WelcomeCredentialsMail($user, $generatedPassword));
-            } catch (\Throwable $e) {
-                report($e);
-            }
+            $welcomePassword = $this->sendWelcomeUnlessLms($user, $generatedPassword, collect([$package]));
 
             Auth::login($user);
             $this->newAccountEmail = $user->email;
@@ -2144,6 +2317,7 @@ new class extends Component
         $order = Order::create([
             'user_id' => auth()->id(),
             'external_practice_id' => $this->activeExternalPracticeId(),
+            'external_practice_name' => $this->activeExternalPracticeName(),
             'package_id' => $package->id,
             'checkout_batch_id' => (string) Str::ulid(),
             'status' => OrderStatus::Paid,
@@ -2163,6 +2337,8 @@ new class extends Component
             'card_expiry_month' => $expMonth,
             'card_expiry_year' => $expYear,
             'card_last_four' => $tokenizeResult['lastFour'],
+            'card_brand' => CardBrand::fromNumber($tokenizeResult['firstSix'] ?? $cardNumber),
+            'card_holder_name' => trim($cardName),
             'mtbc_reference_number' => $tokenizeResult['referenceNumber'],
         ]);
 
@@ -2196,6 +2372,8 @@ new class extends Component
         }
 
         app(FinanceOrderForms::class)->sendNewOrder($order);
+
+        $this->provisionLms([$order->setRelation('package', $package)], welcomePassword: $welcomePassword);
 
         $discountCode->increment('used_count');
         $this->appliedDiscountCodeId = null;
@@ -2285,10 +2463,11 @@ new class extends Component
             'card_expiry_month' => (int) $expMonth,
             'card_expiry_year' => (int) ('20'.$expYear),
             'card_last_four' => $tokenizeResult['lastFour'],
+            'card_brand' => CardBrand::fromNumber($tokenizeResult['firstSix'] ?? $cardNumber),
             'mtbc_reference_number' => $tokenizeResult['referenceNumber'],
         ]);
 
-        ActivityLog::record('order.card_updated', "Payment method updated for {$order->package->name}.", user: auth()->user(), order: $order);
+        ActivityLog::record('order.card_updated', 'Payment method updated for '.($order->package?->name ?? 'package').'.', user: auth()->user(), order: $order);
 
         unset($this->userOrders, $this->batchOrders, $this->currentOrder);
     }
@@ -2500,30 +2679,28 @@ new class extends Component
         IntakeUpload::whereIn('id', $reviewableUploadIds)->get()
             ->each(fn (IntakeUpload $upload) => ProcessIntakeUpload::dispatch($upload));
 
-        // Professional/Advanced go straight into review (and AI document generation) instead of
-        // waiting for an admin to click "Mark as Under Review"; Essential stays Submitted since
-        // there's nothing to generate for it.
+        // Once the intake is submitted, the submission is automatically moved to "under review"
+        // and the AI + included document generation kicks off right away — no admin manual step.
         $reviewStarter = app(IntakeReviewStarter::class);
 
         foreach ($orders as $order) {
-            if ($order->package?->includesWorkflowQuestionnaire()) {
-                $reviewStarter->start(IntakeSubmission::where('order_id', $order->id)->first());
+            $submission = IntakeSubmission::where('order_id', $order->id)->first();
+
+            if ($submission) {
+                $reviewStarter->start($submission);
             }
         }
 
-        // Intake submission is what unlocks the LMS: enrol the client in the training courses (plus
-        // the course for the practice's state) once, if any package in this batch includes access.
-        if ($orders->contains(fn (Order $order) => $order->package?->includesLmsAccess())) {
-            $practiceAddress = auth()->user()->practice?->address ?: ($primaryOrder->billing_address['state'] ?? null);
-            ProvisionLmsAccount::dispatch(auth()->user(), $practiceAddress);
-        }
+        // The LMS account already exists from when the order was placed. Running again now that the
+        // intake has the practice's own address adds that state's course if it differs (safe to repeat).
+        $this->provisionLms($orders, perOrder: false);
 
         $primarySubmission->refresh();
         $primarySubmission->setRelation('order', $primaryOrder);
 
         $admins = User::where('role', UserRole::Admin)->get();
 
-        $admins->each(function (User $admin) use ($primarySubmission) {
+        $admins->filter(fn (User $admin) => $admin->wantsEmail(AdminEmail::IntakeSubmissions))->each(function (User $admin) use ($primarySubmission) {
             try {
                 Mail::to($admin->email)->send(new AdminIntakeSubmittedMail($primarySubmission));
             } catch (\Throwable $e) {
@@ -2567,6 +2744,7 @@ new class extends Component
             $this->dashboardOrderId ??= $orders->max('id');
             unset($this->completedMilestone, $this->batchOrders);
             $this->step = 5;
+            $this->welcomeApprovedClient();
         }
     }
 
@@ -2666,7 +2844,13 @@ $steps = [
 5 => 'Dashboard',
 ];
 $milestone = $this->completedMilestone;
-$progressPct = ($milestone / 4) * 100;
+// The bar reaches the circle of the step being worked on (the one after the last finished step).
+// Alpine below measures the real circle positions; this is the no-JS approximation.
+$progressPct = match (true) {
+    $milestone <= 0 => 0,
+    $milestone >= 4 => 100,
+    default => ($milestone / 4) * 100,
+};
 @endphp
 
 <div class="space-y-4 xl:space-y-0 xl:grid xl:grid-cols-[1fr_320px] xl:gap-6 xl:items-start">
@@ -2729,9 +2913,9 @@ $progressPct = ($milestone / 4) * 100;
                     calculate price
             </div>
             @endif
-            <div class="text-empower-muted text-xs mt-1">
+            {{-- <div class="text-empower-muted text-xs mt-1">
                 {{ $heroPackages->pluck('name')->implode(' + ') }}
-            </div>
+            </div> --}}
             @if($heroProviders && ! $this->partnerBilledClient)
             <div class="text-empower-muted text-xs mt-1 pt-1 border-t border-[#eef2f6]">
                 {{ $heroProviders }} provider{{ $heroProviders === 1 ? '' : 's' }} &middot; ${{
@@ -2746,8 +2930,38 @@ $progressPct = ($milestone / 4) * 100;
 {{-- ── Main column (everything but the hero) — its own track in the xl grid above ── --}}
 <div class="xl:col-start-1 xl:row-start-1 min-w-0 space-y-4">
 
-    {{-- ── Stepper ── --}}
-    <div class="bg-white border border-[#dbe4ee] rounded-[1.25rem] shadow-[0_18px_50px_rgba(10,32,55,0.08)] p-5">
+    {{-- ── Stepper ── hidden once approved, when only the Dashboard is left --}}
+    @if($milestone < 4)
+    <div class="bg-white border border-[#dbe4ee] rounded-[1.25rem] shadow-[0_18px_50px_rgba(10,32,55,0.08)] p-5"
+        wire:key="stepper-{{ $milestone }}" data-stepper data-milestone="{{ $milestone }}"
+        x-data="{
+            milestone: {{ $milestone }},
+            intake: window.__intakeProgress ?? null,
+            {{-- Where the bar ends, in step units (1 = first circle, 5 = last): the circle of the
+            step being worked on. During Practice Intake it also moves on towards step 3 as the
+            intake fills in, stopping just short of it until the intake is finished. --}}
+            position() {
+                if (this.milestone === 1 && this.intake && this.intake.total > 0) {
+                    return 2 + 0.9 * Math.min(this.intake.done / this.intake.total, 1);
+                }
+                return this.milestone + 1;
+            },
+            place() {
+                const dots = this.$root.querySelectorAll('[data-step-dot]');
+                const track = this.$refs.track, fill = this.$refs.fill;
+                if (! track || ! fill || dots.length < 2) return;
+                if (this.milestone <= 0) { fill.style.width = '0%'; return; }
+                if (this.milestone >= dots.length - 1) { fill.style.width = '100%'; return; }
+                const left = track.getBoundingClientRect().left;
+                const centre = (i) => { const r = dots[i].getBoundingClientRect(); return r.left + r.width / 2 - left; };
+                const p = Math.min(this.position(), dots.length) - 1;
+                const from = Math.min(Math.floor(p), dots.length - 2);
+                const x = centre(from) + (p - from) * (centre(from + 1) - centre(from));
+                fill.style.width = Math.min(Math.max(x, 0), track.clientWidth) + 'px';
+            },
+        }"
+        x-init="$nextTick(() => place()); new ResizeObserver(() => place()).observe($el)"
+        x-on:intake-progress.window="intake = $event.detail; place()">
         <div class="flex justify-between items-center mb-4">
             <p class="text-xs text-[#5d6e7f]">Complete each step to receive your compliance documents.</p>
             <span
@@ -2756,7 +2970,7 @@ $progressPct = ($milestone / 4) * 100;
             </span>
         </div>
 
-        <div class="flex items-start gap-1.5 overflow-x-auto pb-1 -mb-1">
+        <div class="flex items-start gap-1.5 overflow-x-auto pb-1 -mb-1" x-on:scroll="place()">
             @foreach ($steps as $n => $title)
             @php
             $isDone = $n <= $milestone; $isActive=$n===$step; $reachable=$this->canReach($n);
@@ -2764,7 +2978,7 @@ $progressPct = ($milestone / 4) * 100;
                 <div class="flex flex-col items-center gap-1.5 flex-shrink-0 min-w-[5.25rem] {{ $reachable ? 'cursor-pointer' : 'cursor-not-allowed opacity-50' }}"
                     @if($reachable && !$isActive) wire:click="goToStep({{ $n }})" wire:target="goToStep({{ $n }})"
                     wire:loading.class="opacity-50" wire:target="goToStep({{ $n }})" @endif>
-                    <div
+                    <div data-step-dot
                         class="w-9 h-9 rounded-full inline-flex items-center justify-center text-sm font-extrabold flex-shrink-0
                         {{ $isActive ? 'bg-[#12304f] text-white' : ($isDone ? 'bg-[#0b9ed0] text-white' : 'bg-[#edf2f7] text-[#5d6e7f]') }}">
                         @if($reachable && !$isActive)
@@ -2784,17 +2998,41 @@ $progressPct = ($milestone / 4) * 100;
                     </div>
                 </div>
                 @if(!$loop->last)
-                <div class="flex-1 h-0.5 mt-[1.125rem] min-w-4 {{ $n < $milestone ? 'bg-[#0b9ed0]' : 'bg-[#dfe7ef]' }}">
+                <div class="flex-1 h-0.5 mt-[1.125rem] min-w-4 {{ $n <= $milestone ? 'bg-[#0b9ed0]' : 'bg-[#dfe7ef]' }}">
                 </div>
                 @endif
                 @endforeach
         </div>
 
-        <div class="mt-4 h-1.5 bg-[#dbe4ee] rounded-full overflow-hidden">
-            <div class="h-full bg-[#12304f] rounded-full transition-all duration-500"
+        <div class="mt-4 h-1.5 bg-[#dbe4ee] rounded-full overflow-hidden" x-ref="track">
+            <div class="h-full bg-[#12304f] rounded-full transition-all duration-500" x-ref="fill"
                 style="width: {{ $progressPct }}%"></div>
         </div>
     </div>
+    @endif
+
+    {{-- ── Approved: shown once, the first time the Dashboard opens after approval ── --}}
+    @if($approvalWelcomePlan)
+    <div class="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 backdrop-blur-sm px-4"
+        role="dialog" aria-modal="true" aria-labelledby="approval-welcome-title" data-approval-welcome
+        x-data x-on:keydown.escape.window="$wire.dismissApprovalWelcome()">
+        <div class="w-full max-w-md bg-white rounded-2xl shadow-xl p-7 text-center" x-on:click.outside="$wire.dismissApprovalWelcome()">
+            <div class="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-full bg-[#d7f3ea] text-[#117a51]">
+                <svg width="28" height="28" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <path d="M5 12.5l4.5 4.5L19 7.5" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+            </div>
+            <h3 id="approval-welcome-title" class="text-xl font-extrabold text-[#0e1b30]">Congratulations!</h3>
+            <p class="mt-2 text-sm text-[#5d6e7f] leading-relaxed">
+                Your profile has been approved. Thank you for choosing {{ $approvalWelcomePlan }}.
+            </p>
+            <button type="button" wire:click="dismissApprovalWelcome" x-init="$nextTick(() => $el.focus())"
+                class="mt-6 w-full rounded-lg bg-[#12304f] px-4 py-2.5 text-sm font-bold text-white hover:bg-[#0c233b] transition-colors">
+                Go to my dashboard
+            </button>
+        </div>
+    </div>
+    @endif
 
     {{-- ── Step 1: Payment ── --}}
     @if($step === 1)
@@ -2864,6 +3102,7 @@ $progressPct = ($milestone / 4) * 100;
                     @endif
                 </div>
                 @endforeach
+                @include('components.portal._lms-order-cta', ['orders' => $this->batchOrders])
             </section>
             <aside class="flex flex-col justify-between bg-[#f2f8fd] border border-[#d4e5f1] rounded-[1.25rem] p-5">
                 <div>
@@ -3116,6 +3355,7 @@ $progressPct = ($milestone / 4) * 100;
                         @endif
                     </p>
                 </div>
+                @include('components.portal._lms-order-cta', ['orders' => $this->batchOrders])
             </div>
         </div>
         @elseif(! $this->selectedPackage && $milestone < 1) <div
@@ -3255,7 +3495,18 @@ $progressPct = ($milestone / 4) * 100;
                             maxlength="150" pattern="[^\s@]+@[^\s@]+\.[^\s@]+"
                             title="Please include a domain extension, e.g. name@example.com"
                             class="w-full rounded-xl border border-empower-border bg-[#f8fbfd] px-4 py-2.5 text-sm text-empower-text focus:outline-none focus:ring-2 focus:ring-accent focus:border-transparent transition">
-                        @error('accountEmail') <p class="mt-1 text-xs text-red-600">{{ $message }}</p> @enderror
+                        @error('accountEmail')
+                        @if($message === $this::EMAIL_TAKEN)
+                        @php $links = $this->existingAccountLinks(); @endphp
+                        <p class="mt-1 text-xs text-red-600" data-email-taken>
+                            {{ $message }}
+                            <a href="{{ $links['login'] }}" class="font-semibold underline hover:text-red-800">Log in</a>
+                            or <a href="{{ $links['reset'] }}" class="font-semibold underline hover:text-red-800">reset your password</a>.
+                        </p>
+                        @else
+                        <p class="mt-1 text-xs text-red-600">{{ $message }}</p>
+                        @endif
+                        @enderror
                     </div>
                 </div>
                 <p class="text-xs text-empower-muted mt-2">We'll email you a secure, auto-generated password to log
@@ -3286,6 +3537,7 @@ $progressPct = ($milestone / 4) * 100;
 
         <div x-data="{
                     cardNameValid: false, cardNumberValid: false, cardExpiryError: '', cardCvcValid: false, showTerms: false, termsAccepted: false,
+                    msaOpened: @js(session()->has(CareCloudMsaController::SESSION_KEY)),
                 }"
             class="flex flex-col bg-white border border-empower-border rounded-[1.25rem] shadow-[0_18px_50px_rgba(10,32,55,0.08)] p-4">
             <p class="text-xs font-extrabold uppercase tracking-widest text-empower-muted mb-1">Step 1.2</p>
@@ -3436,16 +3688,21 @@ $progressPct = ($milestone / 4) * 100;
                     x-on:click.outside="showTerms = false">
                     <h3 class="text-base font-semibold text-navy mb-2">Review &amp; Accept Terms &amp; Conditions
                     </h3>
-                    <p class="text-sm text-empower-muted mb-4">Before we process your payment, please confirm you
-                        agree
-                        to our Terms &amp; Conditions and the CareCloud Master Services Agreement (MSA).</p>
-                    <a href="{{ config('services.carecloud.msa_url') }}" target="_blank" rel="noopener noreferrer"
-                        class="inline-flex items-center gap-1 text-sm font-semibold text-[#1a7aad] hover:underline mb-4">
-                        Read the CareCloud MSA &#8599;
+                    <p class="text-sm text-empower-muted mb-4">Before we process your payment, please confirm you agree to our Terms &amp; Conditions.</p>
+                    {{-- Opening the Terms & Conditions is required before the box below can be ticked: the
+                    link goes through route('carecloud.msa'), which records it in the session (pay() and
+                    payFreeTrial() check that too) before redirecting to the document. --}}
+                    <a href="{{ route('carecloud.msa') }}" target="_blank" rel="noopener noreferrer"
+                        x-on:click="msaOpened = true" data-msa-link
+                        class="inline-flex items-center gap-1 text-sm font-semibold text-[#1a7aad] hover:underline mb-2">
+                        Read the Terms &amp; Conditions &#8599;
                     </a>
-                    <label class="flex items-start gap-2.5 mb-5 cursor-pointer">
-                        <input type="checkbox" x-model="termsAccepted"
-                            class="mt-0.5 h-4 w-4 rounded border-empower-border text-accent focus:ring-accent">
+                    <p x-show="!msaOpened" class="text-xs font-semibold text-[#9a6700] mb-3" data-msa-required>
+                        Please open and review the Terms &amp; Conditions before agreeing.</p>
+                    <p x-show="msaOpened" x-cloak class="text-xs font-semibold text-[#117a51] mb-3">&#10003; Terms &amp; Conditions opened</p>
+                    <label class="flex items-start gap-2.5 mb-5" :class="msaOpened ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'">
+                        <input type="checkbox" x-model="termsAccepted" :disabled="!msaOpened"
+                            class="mt-0.5 h-4 w-4 rounded border-empower-border text-accent focus:ring-accent disabled:cursor-not-allowed">
                         <span class="text-sm text-empower-text">I agree to the Terms &amp; Conditions.</span>
                     </label>
                     <div class="flex justify-end gap-3">
@@ -3829,9 +4086,14 @@ $progressPct = ($milestone / 4) * 100;
                 practice responses. Questions marked &ldquo;Policy default&rdquo; use the manual's best-practice
                 language.</p>
             @endif
-            <div class="divide-y divide-[#eef2f6] border border-[#eef2f6] rounded-xl">
-                @foreach($this->answerSummaryRows as $row)
-                <div @if(! empty($row['details'])) x-data="{ open: false }" @endif>
+            @php
+            $answerRows = $this->answerSummaryRows;
+            @endphp
+            <div
+                class="{{ count($answerRows) > 1 ? 'grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3' : 'divide-y divide-[#eef2f6] border border-[#eef2f6] rounded-xl' }}">
+                @foreach($answerRows as $row)
+                <div class="{{ count($answerRows) > 1 ? 'border border-[#eef2f6] rounded-xl overflow-hidden' : '' }}"
+                    x-data="{ open: false }">
                     <button type="button" @if(! empty($row['details'])) x-on:click="open = !open" @endif
                         @if(empty($row['details'])) disabled @endif
                         class="w-full flex items-center justify-between gap-3 px-4 py-3 text-left transition-colors {{ ! empty($row['details']) ? 'cursor-pointer hover:bg-[#f8fbfd]' : 'cursor-default' }}">
@@ -4720,10 +4982,13 @@ $progressPct = ($milestone / 4) * 100;
                         : $type->label().($location ? ' — '.$location->name : '').($sourceUpload ? ' —
                         '.$sourceUpload->original_filename : '');
                         [$badgeClass, $badgeLabel] = match(true) {
+                        // Uploaded by Empower's team rather than generated: never "Generating" or "Failed".
+                        ! $doc && $type->isManualUploadOnly() => ['bg-[#edf2f7] text-[#5d6e7f]', 'In Review'],
                         ! $doc => ['bg-[#fff3cd] text-[#9a6700]', 'Generating'],
                         (bool) $doc->is_stale => ['bg-[#fde2e2] text-[#a53b3b]', 'Outdated'],
                         $doc->isReady() => ['bg-[#d7f3ea] text-[#117a51]', 'Current'],
                         $doc->wasRevoked() => ['bg-[#fde8cc] text-[#9a5b0f]', 'Updated'],
+                        $type->isManualUploadOnly() => ['bg-[#edf2f7] text-[#5d6e7f]', 'In Review'],
                         $doc->status === DocumentStatus::Failed => ['bg-[#fde2e2] text-[#a53b3b]', 'Failed'],
                         $doc->status === DocumentStatus::Completed => ['bg-[#edf2f7] text-[#5d6e7f]', 'Pending Review'],
                         default => ['bg-[#fff3cd] text-[#9a6700]', 'Generating'],
@@ -4790,6 +5055,31 @@ $progressPct = ($milestone / 4) * 100;
                         </div>
                         @endforeach
 
+                        @if($this->currentOrder?->intakeSubmission?->status === IntakeSubmissionStatus::Approved)
+                        <div class="flex items-center gap-3 px-4 py-3">
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
+                                class="text-[#1a7aad] flex-shrink-0">
+                                <path d="M6 2h9l5 5v15H6V2z" stroke="currentColor" stroke-width="1.6"
+                                    stroke-linejoin="round" />
+                                <path d="M15 2v5h5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+                            </svg>
+                            <p class="flex-1 text-sm font-semibold text-[#173045]">Compliance Hotline Poster</p>
+                            <a href="{{ asset('compliance%20hotline%20poster_empower.pdf') }}"
+                                download="compliance-hotline-poster.pdf"
+                                class="inline-flex items-center gap-2 flex-shrink-0 rounded-lg border border-[#dbe4ee] bg-white px-3 py-1.5 text-xs font-bold text-[#173045] hover:bg-[#f4f7fb] transition-colors">
+                                <svg class="h-4 w-4 text-red-600" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                                    <path d="M6 2h9l5 5v15H6V2Z" stroke="currentColor" stroke-width="1.6"
+                                        stroke-linejoin="round" />
+                                    <path d="M15 2v5h5" stroke="currentColor" stroke-width="1.6"
+                                        stroke-linejoin="round" />
+                                    <path d="M8 16h8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+                                    <path d="M8 18h6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+                                </svg>
+                                Download PDF
+                            </a>
+                        </div>
+                        @endif
+
                         @if($this->primarySubmission)
                         <div class="flex items-center gap-3 px-4 py-3">
                             <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
@@ -4806,7 +5096,7 @@ $progressPct = ($milestone / 4) * 100;
                     </div>
 
                     <p class="text-xs text-[#5d6e7f] mt-2">For any queries, <a
-                            href="{{ route('contact', ['package' => $this->currentOrder->package?->slug]) }}"
+                            href="{{ route('contact', ['package' => $this->currentOrder?->package?->slug]) }}"
                             wire:navigate class="font-semibold text-[#1a7aad] hover:underline">contact us</a>.</p>
                 </div>
                 @elseif($dashboardTab === 'payments')
@@ -4910,16 +5200,7 @@ $progressPct = ($milestone / 4) * 100;
             </div>
         </div>
 
-        <div class="flex justify-start">
-            <button wire:click="goToStep(4)" wire:target="goToStep(4)" wire:loading.attr="disabled"
-                wire:target="goToStep(4)"
-                class="rounded border border-[#dbe4ee] px-4 py-2 text-sm font-semibold text-[#5d6e7f] hover:bg-[#f4f7fb] transition-colors">
-                <span wire:loading.remove wire:target="goToStep(4)">Back to Review</span>
-                <span wire:loading.inline-flex wire:target="goToStep(4)" class="inline-flex items-center gap-1.5">
-                    <x-spinner class="h-3.5 w-3.5" /> Loading…
-                </span>
-            </button>
-        </div>
+        {{-- No "Back to Review": once approved the intake steps are closed. --}}
     </div>
 
     {{-- Shared "Cancel subscription" confirmation modal — one Alpine scope wraps the whole

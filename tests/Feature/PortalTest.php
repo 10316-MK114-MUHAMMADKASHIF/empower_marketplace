@@ -4,12 +4,14 @@ namespace Tests\Feature;
 
 use App\Enums\AiExtractionStatus;
 use App\Enums\BillingCycle;
+use App\Enums\CardBrand;
 use App\Enums\DocumentType;
 use App\Enums\IntakeSubmissionStatus;
 use App\Enums\IntakeUploadType;
 use App\Enums\OrderStatus;
 use App\Enums\PaymentStatus;
 use App\Enums\UserRole;
+use App\Http\Controllers\CareCloudMsaController;
 use App\Jobs\GenerateComplianceDocument;
 use App\Jobs\ProcessIntakeUpload;
 use App\Mail\AdminIntakeSubmittedMail;
@@ -408,7 +410,8 @@ class PortalTest extends TestCase
             ->set('email', $user->email)
             ->set('password', $capturedPassword)
             ->call('login')
-            ->assertRedirect(route('portal'));
+            // The emailed password is temporary: first login goes to My Account to replace it.
+            ->assertRedirect(route('account').'#security');
     }
 
     public function test_guest_pay_requires_account_fields(): void
@@ -1093,6 +1096,67 @@ class PortalTest extends TestCase
         $this->assertDatabaseMissing('orders', ['user_id' => $user->id]);
     }
 
+    public function test_pay_requires_the_carecloud_msa_to_have_been_opened(): void
+    {
+        $this->fakeSuccessfulCharge();
+        session()->forget(CareCloudMsaController::SESSION_KEY);
+        $user = User::factory()->create();
+        Practice::factory()->create(['user_id' => $user->id]);
+        $package = Package::factory()->create(['slug' => 'essential', 'annual_price' => 999, 'is_active' => true]);
+
+        Livewire::actingAs($user)
+            ->test('portal')
+            ->set('selectedPackageId', $package->id)
+            ->set('billingAddress1', '7 Clyde Road')
+            ->set('billingCity', 'Somerset')
+            ->set('billingState', 'NJ')
+            ->set('billingZip', '08873')
+            ->assertSeeHtml('href="'.route('carecloud.msa').'"')
+            ->assertSee('Before we process your payment, please confirm you agree to our Terms &amp; Conditions.', false)
+            ->assertSee('Read the Terms &amp; Conditions', false)
+            ->assertDontSee('MSA')
+            ->assertSee('Please open and review the Terms &amp; Conditions before agreeing.', false)
+            ->call('pay', 'Jane Provider', '4242 4242 4242 4242', '12/27', '123', true)
+            ->assertHasErrors(['termsAccepted'])
+            ->assertSee('Please open and review the Terms &amp; Conditions before agreeing to them.', false);
+
+        $this->assertDatabaseMissing('orders', ['user_id' => $user->id]);
+    }
+
+    public function test_free_trial_requires_the_carecloud_msa_to_have_been_opened(): void
+    {
+        $this->fakeSuccessfulTokenize();
+        session()->forget(CareCloudMsaController::SESSION_KEY);
+        $package = Package::factory()->create(['slug' => 'essential', 'annual_price' => 999, 'is_active' => true]);
+        DiscountCode::factory()->freeTrial(30)->create(['code' => 'TRIAL30']);
+        $user = User::factory()->create();
+        Practice::factory()->create(['user_id' => $user->id]);
+
+        Livewire::actingAs($user)
+            ->test('portal')
+            ->set('selectedPackageId', $package->id)
+            ->set('billingAddress1', '7 Clyde Road')
+            ->set('billingCity', 'Somerset')
+            ->set('billingState', 'NJ')
+            ->set('billingZip', '08873')
+            ->set('discountCodeInput', 'TRIAL30')
+            ->call('applyDiscountCode')
+            ->call('payFreeTrial', 'Jane Provider', '4242 4242 4242 4242', '12/27', '123', true)
+            ->assertHasErrors(['termsAccepted']);
+
+        $this->assertDatabaseMissing('orders', ['user_id' => $user->id]);
+    }
+
+    public function test_opening_the_carecloud_msa_link_records_it_and_redirects_to_the_msa(): void
+    {
+        config(['services.carecloud.msa_url' => 'https://carecloud.example/msa']);
+        session()->forget(CareCloudMsaController::SESSION_KEY);
+
+        $this->get(route('carecloud.msa'))
+            ->assertRedirect('https://carecloud.example/msa')
+            ->assertSessionHas(CareCloudMsaController::SESSION_KEY);
+    }
+
     public function test_pay_succeeds_when_terms_are_accepted(): void
     {
         $this->fakeSuccessfulCharge();
@@ -1474,6 +1538,8 @@ class PortalTest extends TestCase
         // next renewal exactly like the free-trial-converted path does.
         $this->assertSame('4111114281501111', $order->clover_card_token);
         $this->assertSame('1111', $order->card_last_four);
+        $this->assertSame(CardBrand::Visa, $order->card_brand);
+        $this->assertSame('Jane Provider', $order->card_holder_name);
         $this->assertSame('REF123', $order->mtbc_reference_number);
         $this->assertNotNull($order->next_bill_date);
         $this->assertTrue($order->next_bill_date->isSameDay(now()->addMonth()));
@@ -1676,6 +1742,8 @@ class PortalTest extends TestCase
         $this->assertSame(12, $order->card_expiry_month);
         $this->assertSame(2027, $order->card_expiry_year);
         $this->assertSame('1111', $order->card_last_four);
+        $this->assertSame(CardBrand::Visa, $order->card_brand);
+        $this->assertSame('Jane Provider', $order->card_holder_name);
         $this->assertSame('REF123', $order->mtbc_reference_number);
         $this->assertNotNull($order->trial_ends_at);
         $this->assertEqualsWithDelta(now()->addDays(30)->timestamp, $order->trial_ends_at->timestamp, 5);
@@ -2114,6 +2182,7 @@ class PortalTest extends TestCase
         $component = Livewire::actingAs($user)
             ->test('portal')
             ->assertSet('step', 3)
+            ->assertSee('grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3', false)
             ->assertSee('Documented procedures (section gate)')
             ->assertSee('No documented procedures · policy defaults for all 1')
             ->assertSee('Skipped by your answers (section removed)')
@@ -2288,6 +2357,7 @@ class PortalTest extends TestCase
             ->assertSet('step', 3)
             ->assertSet('certifiedByName', $user->name)
             ->assertSet('certifiedByTitle', 'Account Holder')
+            ->assertSee('divide-y divide-[#eef2f6] border border-[#eef2f6] rounded-xl', false)
             ->assertSee('Sunrise Family Medicine')
             ->assertSee('employee-handbook.pdf')
             ->call('finalizeIntake')
@@ -2372,7 +2442,7 @@ class PortalTest extends TestCase
 
         $this->assertDatabaseHas('intake_submissions', [
             'order_id' => $order->id,
-            'status' => IntakeSubmissionStatus::Submitted->value,
+            'status' => IntakeSubmissionStatus::UnderReview->value,
             'certified_by_name' => 'Jane Provider',
             'certified_by_title' => 'Owner',
             'certified_signature' => 'Jane Provider',
@@ -2433,7 +2503,7 @@ class PortalTest extends TestCase
             ->call('finalizeIntake')
             ->assertSet('step', 4);
 
-        $this->assertDatabaseHas('intake_submissions', ['order_id' => $orderA->id, 'status' => IntakeSubmissionStatus::Submitted->value]);
+        $this->assertDatabaseHas('intake_submissions', ['order_id' => $orderA->id, 'status' => IntakeSubmissionStatus::UnderReview->value]);
         $this->assertDatabaseHas('intake_submissions', ['order_id' => $orderB->id, 'status' => IntakeSubmissionStatus::UnderReview->value]);
 
         $this->assertDatabaseCount('intake_uploads', 2);
@@ -2565,6 +2635,27 @@ class PortalTest extends TestCase
         IntakeSubmission::factory()->approved()->create(['order_id' => $order->id]);
 
         return $order;
+    }
+
+    public function test_compliance_hotline_poster_is_available_in_the_dashboard_after_submission_approval(): void
+    {
+        $user = User::factory()->create();
+        Practice::factory()->locked()->create(['user_id' => $user->id]);
+        $order = $this->makeApprovedOrder($user);
+
+        Livewire::actingAs($user)
+            ->test('portal')
+            ->set('step', 5)
+            ->assertSee('Compliance Hotline Poster')
+            ->assertSee('href="'.asset('compliance%20hotline%20poster_empower.pdf').'"', false)
+            ->assertSee('download="compliance-hotline-poster.pdf"', false);
+
+        $order->intakeSubmission->update(['status' => IntakeSubmissionStatus::UnderReview]);
+
+        Livewire::actingAs($user)
+            ->test('portal')
+            ->set('step', 5)
+            ->assertDontSee('Compliance Hotline Poster');
     }
 
     public function test_completed_but_unapproved_document_shows_pending_review_with_no_download_link(): void
