@@ -379,6 +379,7 @@ PROMPT;
             'officerEmail' => $officer['email'],
             'officerPhone' => $officer['phone'],
             'date' => $viewData['generatedAt']->format('F j, Y'),
+            'effectiveDate' => (string) config('documents.effective_date'),
         ]);
 
         $pdfPath = "{$basePath}/{$slug}.pdf";
@@ -496,7 +497,10 @@ PROMPT;
             'specialty' => $practice?->specialty ?? '',
             'provider_count' => (string) ($practice?->billable_providers_count ?? ''),
             'package_name' => $viewData['order']->package?->name ?? '',
+            // Date Created: the day this client's copy is made. Effective Date: the regulatory
+            // revision of the templates themselves (config/documents.php), the same on every copy.
             'date' => $viewData['generatedAt']->format('F j, Y'),
+            'effective_date' => (string) config('documents.effective_date'),
             'osha_location_name' => $viewData['oshaLocation']?->name ?? '',
             'manual_history_change_type' => $doc->wasRecentlyCreated ? 'New' : 'Revision',
             'manual_history_description' => $doc->wasRecentlyCreated

@@ -23,7 +23,8 @@ tr:nth-child(even) td { background-color: #f4f7fb; }
             <p style="margin: 2px 0; color: #5d6e7f; font-size: 9pt;">{{ $practice?->name ?? 'Healthcare Practice' }}</p>
         </td>
         <td style="border: none; padding: 0; text-align: right; vertical-align: top; font-size: 8pt; color: #5d6e7f;">
-            Generated: {{ $generatedAt->format('F j, Y') }}<br>
+            Effective Date: {{ config('documents.effective_date') }}<br>
+            Date Created: {{ $generatedAt->format('F j, Y') }}<br>
             Package: {{ $order->package?->name ?? '' }}
         </td>
     </tr>

@@ -14,8 +14,6 @@ use Illuminate\Support\Collection;
  */
 class Questionnaires
 {
-    private const DIRECTORY = 'Manuals/Questionnaires';
-
     /** @return Collection<int, array{file: string, title: string, description: string, tiers: ?array<int, string>, uploadType: IntakeUploadType, required: bool, isVisible: bool}> */
     private static function catalog(): Collection
     {
@@ -89,10 +87,5 @@ class Questionnaires
             ->update(['is_required' => false]);
 
         return $promoted;
-    }
-
-    public static function url(string $filename): string
-    {
-        return asset(self::DIRECTORY.'/'.rawurlencode($filename));
     }
 }

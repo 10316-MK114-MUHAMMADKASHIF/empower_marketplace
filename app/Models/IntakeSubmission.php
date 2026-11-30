@@ -13,6 +13,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 #[Fillable([
     'order_id', 'status', 'handbook_answers',
     'reviewer_notes', 'reviewed_by', 'reviewed_at', 'approval_welcome_shown_at', 'submitted_at', 'under_review_started_at',
+    'documents_generation_started_at', 'documents_generation_started_by',
     'certified_by_name', 'certified_by_title', 'certified_signature', 'certified_at',
     'wizard_screen', 'wizard_reached_screens', 'wizard_skipped_question_ids', 'wizard_missing_document_categories',
     'wizard_selected_services', 'wizard_section_gates', 'wizard_skipped_section_ids',
@@ -34,6 +35,7 @@ class IntakeSubmission extends Model
             'approval_welcome_shown_at' => 'datetime',
             'submitted_at' => 'datetime',
             'under_review_started_at' => 'datetime',
+            'documents_generation_started_at' => 'datetime',
             'certified_at' => 'datetime',
             'wizard_reached_screens' => 'array',
             'wizard_skipped_question_ids' => 'array',
@@ -68,6 +70,12 @@ class IntakeSubmission extends Model
     public function intakeAnswers(): HasMany
     {
         return $this->hasMany(IntakeAnswer::class);
+    }
+
+    /** The admin who clicked "Generate Documents" (see IntakeReviewStarter::generateDocuments()). */
+    public function documentsGenerationStartedBy(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'documents_generation_started_by');
     }
 
     public function allUploadsProcessed(): bool

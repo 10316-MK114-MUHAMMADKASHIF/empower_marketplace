@@ -218,6 +218,7 @@ class GenerateComplianceDocumentTest extends TestCase
 
         $bytes = Storage::disk('local')->get($doc->docx_storage_path);
         $this->assertStringStartsWith('PK', $bytes);
+        $this->assertCoverShowsEffectiveAndCreatedDates($doc);
 
         Storage::disk('local')->deleteDirectory("private/compliance/{$order->id}");
     }
@@ -436,7 +437,10 @@ class GenerateComplianceDocumentTest extends TestCase
         int $questionCount,
     ): void {
         $this->mock(CompliancePdfGenerator::class, function ($mock) {
-            $mock->shouldReceive('generate')->once()->andReturn('%PDF-1.4 fake protected pdf');
+            // The PDF cover prints the Effective Date alongside the Date Created.
+            $mock->shouldReceive('generate')->once()
+                ->withArgs(fn ($html, $password, $manual) => $manual['effectiveDate'] === 'November 2026' && $manual['date'] === now()->format('F j, Y'))
+                ->andReturn('%PDF-1.4 fake protected pdf');
         });
 
         $order = $this->makeOrder('complete');
@@ -479,6 +483,42 @@ class GenerateComplianceDocumentTest extends TestCase
         $this->assertStringContainsString(reset($extraAnswers), $xml);
         $this->assertStringNotContainsString('Click or tap here to enter text.', $xml);
         $this->assertStringNotContainsString('COMPANY', $xml);
+        $this->assertCoverShowsEffectiveAndCreatedDates($doc);
+
+        Storage::disk('local')->deleteDirectory("private/compliance/{$order->id}");
+    }
+
+    /** Effective Date is the templates' regulatory revision (config/documents.php); Date Created is today. */
+    private function assertCoverShowsEffectiveAndCreatedDates(GeneratedDocument $doc): void
+    {
+        $zip = new \ZipArchive;
+        $zip->open(Storage::disk('local')->path($doc->docx_storage_path));
+        $text = strip_tags($zip->getFromName('word/document.xml'));
+        $zip->close();
+
+        $this->assertStringContainsString('Effective Date: November 2026', $text);
+        $this->assertStringContainsString('Date Created: '.now()->format('F j, Y'), $text);
+        $this->assertStringNotContainsString('${effective_date}', $text);
+        $this->assertStringNotContainsString('01/01/2014', $text);
+    }
+
+    public function test_every_hipaa_privacy_policy_is_effective_from_the_configured_date(): void
+    {
+        config(['documents.effective_date' => 'December 2027']);
+        $this->mock(CompliancePdfGenerator::class, fn ($mock) => $mock->shouldReceive('generate')->andReturn('%PDF-1.4'));
+        $order = $this->makeOrder('complete');
+
+        GenerateComplianceDocument::dispatchSync($order, DocumentType::HipaaPrivacyPolicy);
+
+        $doc = GeneratedDocument::where('order_id', $order->id)->firstOrFail();
+        $zip = new \ZipArchive;
+        $zip->open(Storage::disk('local')->path($doc->docx_storage_path));
+        $text = strip_tags($zip->getFromName('word/document.xml'));
+        $zip->close();
+
+        // One per policy plus the cover (twice: Word keeps a fallback copy of the text box).
+        $this->assertSame(39, substr_count($text, 'December 2027'));
+        $this->assertStringNotContainsString('04/01/2024', $text);
 
         Storage::disk('local')->deleteDirectory("private/compliance/{$order->id}");
     }

@@ -57,5 +57,5 @@
 </div>
 
 <div class="footer">
-    {{ $practice?->name ?? '' }} &bull; Custom Compliance Document &bull; Generated {{ $generatedAt->format('m/d/Y') }} &bull; CONFIDENTIAL &bull; Prepared by Empower Marketplace
+    {{ $practice?->name ?? '' }} &bull; Custom Compliance Document &bull; Effective {{ config('documents.effective_date') }} &bull; Created {{ $generatedAt->format('m/d/Y') }} &bull; CONFIDENTIAL &bull; Prepared by Empower Marketplace
 </div>

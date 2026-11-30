@@ -14,7 +14,7 @@ class SiteFooterTest extends TestCase
     {
         $this->withoutVite()->get(route('home'))
             ->assertOk()
-            ->assertSee('images/empower-carecloud-logo.png', false)
+            ->assertSee('images/'.rawurlencode('Empower x CareCloud 2 1 logo updated 30-11-26.png'), false)
             ->assertSeeInOrder([
                 'href="https://carecloud.com/privacy-policy/"',
                 'Privacy Policy',
@@ -39,11 +39,11 @@ class SiteFooterTest extends TestCase
             ->assertOk()
             ->assertSee('https://carecloud.com/privacy-policy/', false)
             ->assertSee('https://carecloud.app.box.com/v/ProactiveComplianceTerms', false)
-            ->assertSee('images/empower-carecloud-logo.png', false);
+            ->assertSee('images/'.rawurlencode('Empower x CareCloud 2 1 logo updated 30-11-26.png'), false);
     }
 
     public function test_the_logo_file_exists(): void
     {
-        $this->assertFileExists(public_path('images/empower-carecloud-logo.png'));
+        $this->assertFileExists(public_path('images/Empower x CareCloud 2 1 logo updated 30-11-26.png'));
     }
 }

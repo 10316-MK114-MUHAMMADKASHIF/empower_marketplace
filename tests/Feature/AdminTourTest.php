@@ -43,6 +43,29 @@ class AdminTourTest extends TestCase
         }
     }
 
+    /** Each submission-page step must highlight the card it describes, not a neighbouring one. */
+    public function test_submission_detail_markers_sit_on_the_cards_their_steps_describe(): void
+    {
+        $view = file_get_contents(resource_path('views/components/admin/⚡submission-detail.blade.php'));
+
+        foreach ([
+            'overview' => '$practice?->name',
+            'team' => 'Practice Team &amp; Compliance Contacts',
+            'answers' => 'Practice Intake Answers',
+            'document-review' => '>Document Review</h3>',
+            'generate-documents' => 'Generate Missing Documents',
+            'decision' => 'Review Decision',
+        ] as $marker => $expected) {
+            $start = strpos($view, 'data-tour="'.$marker.'"');
+            $this->assertNotFalse($start, "Missing data-tour=\"{$marker}\".");
+
+            $next = strpos($view, 'data-tour="', $start + 1);
+            $section = substr($view, $start, $next === false ? null : $next - $start);
+
+            $this->assertStringContainsString($expected, $section, "data-tour=\"{$marker}\" isn't on the card that contains \"{$expected}\".");
+        }
+    }
+
     public function test_every_tour_is_keyed_by_a_real_admin_route(): void
     {
         preg_match_all("/^    '(admin\.[a-z.-]+)': \[/m", $this->tourSource(), $matches);

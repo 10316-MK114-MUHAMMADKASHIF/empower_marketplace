@@ -29,7 +29,7 @@
 @endphp
 <table width="100%" cellpadding="0" cellspacing="0">
     <tr>
-        <td><img src="{{ public_path('images/empower-carecloud-logo.png') }}" height="40"></td>
+        <td><img src="{{ public_path('images/Empower x CareCloud 2 1 logo updated 30-11-26.png') }}" height="40"></td>
     </tr>
 </table>
 

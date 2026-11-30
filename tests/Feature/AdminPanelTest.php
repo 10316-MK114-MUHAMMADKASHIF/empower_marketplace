@@ -9,7 +9,6 @@ use App\Enums\DocumentType;
 use App\Enums\IntakeSubmissionStatus;
 use App\Enums\IntakeUploadType;
 use App\Enums\OrderStatus;
-use App\Enums\PaymentStatus;
 use App\Enums\UserRole;
 use App\Jobs\GenerateComplianceDocument;
 use App\Jobs\ProcessIntakeUpload;
@@ -198,15 +197,16 @@ class AdminPanelTest extends TestCase
             'upload_type' => IntakeUploadType::ComplianceEthicsQuestionnaire,
         ]);
 
-        // Submission is still Submitted (review hasn't started), so the placeholder row that
-        // ensureExpectedDocumentsExist() pre-creates should say generation hasn't begun yet —
-        // not claim it's already in progress, since no job has been dispatched for it.
+        // "Generate Documents" hasn't been clicked, so the placeholder row that
+        // ensureExpectedDocumentsExist() pre-creates says so — it doesn't claim to be in progress.
         $this->withoutVite()->actingAs($admin)->get(route('admin.submissions.show', $submission))
             ->assertOk()
             ->assertSee('Document Review')
             ->assertSee('Compliance & Ethics Manual')
             ->assertSee('Not Started')
-            ->assertSee('Generation hasn\'t started yet', false);
+            ->assertSee('Not generated yet. Click Generate Documents', false)
+            ->assertSeeHtml('data-generate-documents')
+            ->assertDontSee('Documents are being generated');
 
         $this->assertDatabaseHas('generated_documents', [
             'order_id' => $submission->order_id,
@@ -227,10 +227,11 @@ class AdminPanelTest extends TestCase
             ->assertSee('download="compliance-hotline-poster.pdf"', false);
     }
 
-    public function test_document_review_shows_waiting_message_once_review_has_started(): void
+    public function test_document_review_shows_waiting_message_once_generation_has_started(): void
     {
         $admin = User::factory()->create(['role' => UserRole::Admin]);
         $submission = $this->makeSubmission(IntakeSubmissionStatus::UnderReview);
+        $submission->update(['documents_generation_started_at' => now()]);
         IntakeUpload::factory()->create([
             'intake_submission_id' => $submission->id,
             'upload_type' => IntakeUploadType::ComplianceEthicsQuestionnaire,
@@ -240,7 +241,8 @@ class AdminPanelTest extends TestCase
             ->assertOk()
             ->assertSee('Documents are being generated')
             ->assertSee('Waiting on AI generation')
-            ->assertDontSee('Generation hasn\'t started yet');
+            ->assertSee('Generate Missing Documents')
+            ->assertDontSee('Not generated yet');
     }
 
     public function test_document_review_shows_an_empty_state_with_no_expected_documents(): void
@@ -694,7 +696,8 @@ class AdminPanelTest extends TestCase
         $component->call('$refresh')->assertSee('Version 3 is current.')->assertSee('All answered');
     }
 
-    public function test_approving_a_professional_submission_dispatches_generation_for_its_included_manuals(): void
+    /** Generation only starts from "Generate Documents", never from Approve. */
+    public function test_approving_a_professional_submission_does_not_start_generation(): void
     {
         Bus::fake();
 
@@ -711,9 +714,7 @@ class AdminPanelTest extends TestCase
             ->test('admin.submission-detail', ['submission' => $submission])
             ->call('approve');
 
-        Bus::assertDispatched(GenerateComplianceDocument::class, fn ($job) => $job->order->id === $order->id && $job->documentType === DocumentType::ComplianceEthicsManual);
-        Bus::assertDispatched(GenerateComplianceDocument::class, fn ($job) => $job->order->id === $order->id && $job->documentType === DocumentType::HipaaPrivacyPolicy);
-        Bus::assertDispatched(GenerateComplianceDocument::class, fn ($job) => $job->order->id === $order->id && $job->documentType === DocumentType::HipaaSecurityManual);
+        Bus::assertNotDispatched(GenerateComplianceDocument::class);
     }
 
     public function test_approving_an_essential_submission_dispatches_no_manual_generation(): void
@@ -753,7 +754,7 @@ class AdminPanelTest extends TestCase
         Bus::assertNotDispatched(GenerateComplianceDocument::class);
     }
 
-    public function test_starting_review_dispatches_generation_for_included_manuals(): void
+    public function test_generate_documents_dispatches_generation_for_included_manuals(): void
     {
         Bus::fake();
 
@@ -771,6 +772,12 @@ class AdminPanelTest extends TestCase
             ->call('startReview');
 
         $this->assertSame(IntakeSubmissionStatus::UnderReview, $submission->fresh()->status);
+        Bus::assertNotDispatched(GenerateComplianceDocument::class);
+
+        Livewire::actingAs($admin)
+            ->test('admin.submission-detail', ['submission' => $submission->fresh()])
+            ->call('generateDocuments');
+
         Bus::assertDispatched(GenerateComplianceDocument::class, fn ($job) => $job->order->id === $order->id && $job->documentType === DocumentType::ComplianceEthicsManual);
         Bus::assertDispatched(GenerateComplianceDocument::class, fn ($job) => $job->order->id === $order->id && $job->documentType === DocumentType::HipaaPrivacyPolicy);
         Bus::assertDispatched(GenerateComplianceDocument::class, fn ($job) => $job->order->id === $order->id && $job->documentType === DocumentType::HipaaSecurityManual);
@@ -801,7 +808,7 @@ class AdminPanelTest extends TestCase
         ]);
     }
 
-    public function test_starting_review_on_an_advanced_submission_does_not_ai_generate_the_sra_or_mini_audit_report(): void
+    public function test_generating_an_advanced_submission_does_not_ai_generate_the_sra_or_mini_audit_report(): void
     {
         Bus::fake();
 
@@ -824,7 +831,7 @@ class AdminPanelTest extends TestCase
 
         Livewire::actingAs($admin)
             ->test('admin.submission-detail', ['submission' => $submission])
-            ->call('startReview');
+            ->call('generateDocuments');
 
         Bus::assertDispatched(GenerateComplianceDocument::class, fn ($job) => $job->order->id === $order->id && $job->documentType === DocumentType::HipaaSecurityManual);
         Bus::assertNotDispatched(GenerateComplianceDocument::class, fn ($job) => $job->documentType === DocumentType::SecurityRiskAssessment);
@@ -3127,208 +3134,5 @@ class AdminPanelTest extends TestCase
 
         $this->assertModelMissing($questionnaire);
         $this->assertDatabaseHas('activity_logs', ['event_type' => 'questionnaire.deleted']);
-    }
-
-    // ── Document generator (admin testing tool) ───────────────────────────────
-
-    public function test_admin_can_view_the_document_generator_page(): void
-    {
-        $admin = User::factory()->create(['role' => UserRole::Admin]);
-
-        $this->withoutVite()->actingAs($admin)->get(route('admin.document-generator'))
-            ->assertOk()
-            ->assertSee('Testing tool only.')
-            ->assertSee('Choose a user');
-    }
-
-    public function test_client_cannot_access_the_document_generator(): void
-    {
-        $client = User::factory()->create(['role' => UserRole::Client]);
-
-        $this->withoutVite()->actingAs($client)->get(route('admin.document-generator'))
-            ->assertRedirect(route('home'));
-    }
-
-    public function test_admin_can_create_a_simulated_test_order_with_no_payment(): void
-    {
-        $admin = User::factory()->create(['role' => UserRole::Admin]);
-        $client = User::factory()->create(['role' => UserRole::Client]);
-        $package = Package::factory()->create(['is_active' => true]);
-
-        Livewire::actingAs($admin)
-            ->test('admin.document-generator')
-            ->set('userId', $client->id)
-            ->set('packageId', $package->id)
-            ->call('createTestOrder');
-
-        $order = Order::where('user_id', $client->id)->where('package_id', $package->id)->firstOrFail();
-
-        $this->assertSame(PaymentStatus::SimulatedPaid, $order->payment_status);
-        $this->assertSame(0.0, (float) $order->amount_paid);
-        $this->assertDatabaseHas('practices', ['user_id' => $client->id]);
-        $this->assertDatabaseHas('activity_logs', ['event_type' => 'order.test_created']);
-        $this->assertDatabaseMissing('payment_logs', ['order_id' => $order->id]);
-    }
-
-    public function test_admin_can_upload_filled_forms_for_the_test_order(): void
-    {
-        Bus::fake();
-        $admin = User::factory()->create(['role' => UserRole::Admin]);
-        $client = User::factory()->create(['role' => UserRole::Client]);
-        Practice::factory()->create(['user_id' => $client->id]);
-        $package = Package::factory()->create(['is_active' => true]);
-        $order = Order::factory()->create(['user_id' => $client->id, 'package_id' => $package->id]);
-
-        $file = UploadedFile::fake()->create('compliance-ethics.docx', 50);
-
-        $component = Livewire::actingAs($admin)
-            ->test('admin.document-generator', ['orderId' => $order->id])
-            ->set('questionnaireFiles.'.IntakeUploadType::ComplianceEthicsQuestionnaire->value, $file)
-            ->call('submitUploads');
-
-        $this->assertDatabaseHas('intake_submissions', [
-            'order_id' => $order->id,
-            'status' => IntakeSubmissionStatus::UnderReview,
-        ]);
-        $this->assertDatabaseHas('intake_uploads', [
-            'upload_type' => IntakeUploadType::ComplianceEthicsQuestionnaire,
-            'original_filename' => 'compliance-ethics.docx',
-        ]);
-        $this->assertSame(OrderStatus::IntakeSubmitted, $order->fresh()->status);
-        $this->assertDatabaseHas('activity_logs', ['event_type' => 'submission.admin_test_uploaded']);
-        Bus::assertDispatched(ProcessIntakeUpload::class);
-
-        // The browser's native file input keeps showing the just-picked filename even after a
-        // successful submit clears the bound property — without a visible success indicator and
-        // an "already uploaded" note, re-clicking Submit with no new file looked like the first
-        // attempt silently failed. Guard both here.
-        $component->assertSee('Uploaded 1 file')
-            ->assertSee('Uploaded: compliance-ethics.docx');
-    }
-
-    public function test_submitting_again_with_no_new_file_shows_a_clear_error_not_a_silent_failure(): void
-    {
-        Bus::fake();
-        $admin = User::factory()->create(['role' => UserRole::Admin]);
-        $client = User::factory()->create(['role' => UserRole::Client]);
-        Practice::factory()->create(['user_id' => $client->id]);
-        $package = Package::factory()->create(['is_active' => true]);
-        $order = Order::factory()->create(['user_id' => $client->id, 'package_id' => $package->id]);
-
-        $file = UploadedFile::fake()->create('compliance-ethics.docx', 50);
-
-        $component = Livewire::actingAs($admin)
-            ->test('admin.document-generator', ['orderId' => $order->id])
-            ->set('questionnaireFiles.'.IntakeUploadType::ComplianceEthicsQuestionnaire->value, $file)
-            ->call('submitUploads');
-
-        // Simulates clicking "Submit for AI Processing" a second time with nothing newly chosen
-        // (questionnaireFiles was cleared after the first successful submit).
-        $component->call('submitUploads')
-            ->assertSee('Choose at least one filled form below before submitting');
-
-        // The first submission must not be undone or duplicated by the second, empty attempt.
-        $this->assertSame(1, IntakeUpload::where('upload_type', IntakeUploadType::ComplianceEthicsQuestionnaire)->count());
-    }
-
-    public function test_admin_can_approve_and_revoke_a_test_document_without_emailing_the_client(): void
-    {
-        Mail::fake();
-        $admin = User::factory()->create(['role' => UserRole::Admin]);
-        $client = User::factory()->create(['role' => UserRole::Client]);
-        Practice::factory()->create(['user_id' => $client->id]);
-        $package = Package::factory()->create(['is_active' => true]);
-        $order = Order::factory()->create(['user_id' => $client->id, 'package_id' => $package->id]);
-        $document = GeneratedDocument::factory()->completed()->create(['order_id' => $order->id]);
-
-        $component = Livewire::actingAs($admin)
-            ->test('admin.document-generator', ['orderId' => $order->id])
-            ->call('approveDocument', $document->id);
-
-        $this->assertTrue($document->fresh()->isApproved());
-        $this->assertDatabaseHas('activity_logs', ['event_type' => 'document.test_approved']);
-        Mail::assertNothingSent();
-
-        $component->call('revokeDocument', $document->id);
-
-        $this->assertFalse($document->fresh()->isApproved());
-        $this->assertDatabaseHas('activity_logs', ['event_type' => 'document.test_approval_revoked']);
-        Mail::assertNothingSent();
-    }
-
-    public function test_admin_can_delete_a_test_order_from_the_document_generator(): void
-    {
-        $admin = User::factory()->create(['role' => UserRole::Admin]);
-        $client = User::factory()->create(['role' => UserRole::Client]);
-        Practice::factory()->create(['user_id' => $client->id]);
-        $package = Package::factory()->create(['is_active' => true]);
-        $order = Order::factory()->create(['user_id' => $client->id, 'package_id' => $package->id]);
-
-        Livewire::actingAs($admin)
-            ->test('admin.document-generator', ['orderId' => $order->id])
-            ->call('deleteTestOrder')
-            ->assertSet('orderId', null);
-
-        $this->assertModelMissing($order);
-        $this->assertDatabaseHas('activity_logs', ['event_type' => 'order.deleted']);
-    }
-
-    public function test_document_generator_offers_to_auto_fill_wizard_driven_manuals(): void
-    {
-        $admin = User::factory()->create(['role' => UserRole::Admin]);
-        $client = User::factory()->create(['role' => UserRole::Client]);
-        Practice::factory()->create(['user_id' => $client->id]);
-        CompliancePolicy::create(['manual' => 'compliance_ethics_manual', 'code' => 'CMP-01', 'title' => 'Oversight', 'requirements' => []]);
-        $package = Package::factory()->create(['is_active' => true, 'included_document_types' => ['compliance_ethics_manual']]);
-        $order = Order::factory()->create(['user_id' => $client->id, 'package_id' => $package->id]);
-
-        $this->withoutVite()->actingAs($admin)->get(route('admin.document-generator', ['orderId' => $order->id]))
-            ->assertOk()
-            ->assertSee('Practice Intake wizard manuals')
-            ->assertSee('Compliance & Ethics Manual');
-    }
-
-    public function test_document_generator_hides_wizard_section_when_package_has_no_wizard_driven_manuals(): void
-    {
-        $admin = User::factory()->create(['role' => UserRole::Admin]);
-        $client = User::factory()->create(['role' => UserRole::Client]);
-        Practice::factory()->create(['user_id' => $client->id]);
-        $package = Package::factory()->create(['is_active' => true, 'included_document_types' => []]);
-        $order = Order::factory()->create(['user_id' => $client->id, 'package_id' => $package->id]);
-
-        $this->withoutVite()->actingAs($admin)->get(route('admin.document-generator', ['orderId' => $order->id]))
-            ->assertOk()
-            ->assertDontSee('Practice Intake wizard manuals');
-    }
-
-    public function test_admin_can_auto_fill_and_generate_wizard_driven_manuals_for_a_test_order(): void
-    {
-        Bus::fake();
-        $admin = User::factory()->create(['role' => UserRole::Admin]);
-        $client = User::factory()->create(['role' => UserRole::Client]);
-        Practice::factory()->create(['user_id' => $client->id]);
-
-        $section = IntakeSection::create(['key' => 'compliance_program', 'label' => 'Compliance program', 'sort_order' => 1]);
-        $policy = CompliancePolicy::create(['manual' => 'compliance_ethics_manual', 'code' => 'CMP-01', 'title' => 'Oversight', 'requirements' => []]);
-        $question = IntakeQuestion::create(['intake_section_id' => $section->id, 'sort_order' => 1, 'title' => 'Owner & board oversight']);
-        $question->policies()->attach($policy->id);
-
-        $package = Package::factory()->create(['is_active' => true, 'included_document_types' => ['compliance_ethics_manual']]);
-        $order = Order::factory()->create(['user_id' => $client->id, 'package_id' => $package->id]);
-
-        Livewire::actingAs($admin)
-            ->test('admin.document-generator', ['orderId' => $order->id])
-            ->call('autoFillWizardAnswers');
-
-        $this->assertDatabaseHas('intake_submissions', ['order_id' => $order->id, 'status' => IntakeSubmissionStatus::Draft, 'wizard_screen' => 'done']);
-        $this->assertDatabaseHas('intake_answers', ['intake_question_id' => $question->id]);
-        $this->assertDatabaseHas('activity_logs', ['event_type' => 'submission.admin_test_answers_filled']);
-
-        Livewire::actingAs($admin)
-            ->test('admin.document-generator', ['orderId' => $order->id])
-            ->call('generateWizardDrivenManuals');
-
-        Bus::assertDispatched(GenerateComplianceDocument::class, fn ($job) => $job->order->id === $order->id && $job->documentType === DocumentType::ComplianceEthicsManual);
-        $this->assertDatabaseHas('activity_logs', ['event_type' => 'document.test_generation_requested']);
     }
 }

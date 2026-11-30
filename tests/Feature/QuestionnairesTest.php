@@ -32,14 +32,6 @@ class QuestionnairesTest extends TestCase
         }
     }
 
-    public function test_url_points_into_the_manuals_directory(): void
-    {
-        $url = Questionnaires::url('HIPAA Security Practice Workflow Questionnaire.docx');
-
-        $this->assertStringContainsString('/Manuals/Questionnaires/', $url);
-        $this->assertStringContainsString('HIPAA%20Security%20Practice%20Workflow%20Questionnaire', $url);
-    }
-
     // ── Visibility ──────────────────────────────────────────────────────────
 
     public function test_a_hidden_questionnaire_is_excluded_from_every_tier(): void
