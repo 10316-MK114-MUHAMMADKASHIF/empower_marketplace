@@ -14,7 +14,7 @@
             change and become binding only under a separate written services agreement.
         </p>
         <div class="mt-5 flex flex-col md:flex-row items-center justify-between gap-4 border-t border-[#d4e5f1] pt-4">
-            <img src="{{ asset('images/empower-carecloud-logo.png') }}" alt="Empower | CareCloud"
+            <img src="{{ asset('images/'.rawurlencode('Empower x CareCloud 2 1 logo updated 30-11-26.png')) }}" alt="Empower | CareCloud"
                 class="h-[34px] sm:h-[46px] w-auto">
             <p class="text-xs text-[#5c778d] text-center">&copy; 2026 CareCloud, Inc. &middot; Empower Healthcare &amp;
                 Compliance Inc. &middot; carecloud.com &middot; empowerhci.com</p>
