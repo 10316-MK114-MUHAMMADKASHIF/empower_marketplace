@@ -1197,7 +1197,7 @@ new class extends Component
 }">
     <div class="flex items-center justify-between">
         <a href="{{ route('admin.submissions') }}" wire:navigate class="text-sm font-semibold text-[#0b9ed0] hover:underline">&larr; Back to submissions</a>
-        <button type="button" x-on:click="confirmAction = 'sendBackForResubmission'" class="text-xs font-bold text-red-600 hover:underline">Send Back for Resubmission</button>
+        <button type="button" data-tour="send-back" x-on:click="confirmAction = 'sendBackForResubmission'" class="text-xs font-bold text-red-600 hover:underline">Send Back for Resubmission</button>
     </div>
 
     @if($notice)
@@ -1222,7 +1222,7 @@ new class extends Component
     @endif
 
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 items-stretch">
-    <div class="bg-white border border-empower-border rounded-[1.25rem] shadow-[0_18px_50px_rgba(10,32,55,0.08)] p-5">
+    <div data-tour="overview" class="bg-white border border-empower-border rounded-[1.25rem] shadow-[0_18px_50px_rgba(10,32,55,0.08)] p-5">
         <div class="flex flex-wrap items-start justify-between gap-3 mb-4">
             <div>
                 <h2 class="text-lg font-semibold text-navy">{{ $practice?->name ?: 'Unnamed practice' }}</h2>
@@ -1315,7 +1315,7 @@ new class extends Component
     @endif
 
     @if($practice)
-    <div data-tour="answers" class="bg-white border border-empower-border rounded-[1.25rem] shadow-[0_18px_50px_rgba(10,32,55,0.08)] p-5">
+    <div data-tour="team" class="bg-white border border-empower-border rounded-[1.25rem] shadow-[0_18px_50px_rgba(10,32,55,0.08)] p-5">
         <div class="flex items-start justify-between gap-3 mb-1">
             <h3 class="text-sm font-semibold text-navy">Practice Team &amp; Compliance Contacts</h3>
             @if(! $editingTeam)
@@ -1446,7 +1446,7 @@ new class extends Component
     @endif
 
     @if($this->intakeAnswersBySection->isNotEmpty())
-    <div data-tour="document-review" class="bg-white border border-empower-border rounded-[1.25rem] shadow-[0_18px_50px_rgba(10,32,55,0.08)] p-5">
+    <div data-tour="answers" class="bg-white border border-empower-border rounded-[1.25rem] shadow-[0_18px_50px_rgba(10,32,55,0.08)] p-5">
         <h3 class="text-sm font-semibold text-navy mb-1">Practice Intake Answers</h3>
         <p class="text-xs text-empower-muted mb-4">What the practice typed into the intake wizard — this drives the generated manuals' content. Edit an answer below to correct it before documents are (re)generated.</p>
 
@@ -1520,7 +1520,7 @@ new class extends Component
     </div>
     @endif
 
-    <div @if($this->isGenerating) wire:poll.5s="$refresh" @endif
+    <div data-tour="document-review" @if($this->isGenerating) wire:poll.5s="$refresh" @endif
         class="bg-white border border-empower-border rounded-[1.25rem] shadow-[0_18px_50px_rgba(10,32,55,0.08)] p-5">
             <div class="flex flex-wrap items-center justify-between gap-3 mb-1">
                 <h3 class="text-sm font-semibold text-navy">Document Review</h3>
@@ -1530,7 +1530,7 @@ new class extends Component
                     @if($generationStartedAt)
                     <p class="text-xs text-empower-muted" data-generation-started>Started {{ $generationStartedAt->format('M j, Y g:i A') }}{{ $submission->documentsGenerationStartedBy ? ' by '.$submission->documentsGenerationStartedBy->name : '' }}</p>
                     @endif
-                    <button type="button" x-on:click="confirmAction = 'generateDocuments'" wire:loading.attr="disabled" wire:target="generateDocuments" data-generate-documents
+                    <button type="button" x-on:click="confirmAction = 'generateDocuments'" wire:loading.attr="disabled" wire:target="generateDocuments" data-generate-documents data-tour="generate-documents"
                         class="inline-flex items-center gap-2 rounded-lg bg-navy px-4 py-2 text-xs font-bold text-white hover:bg-[#0f2a44] transition-colors disabled:opacity-60">
                         <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9z" /><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z" /></svg>
                         <span wire:loading.remove wire:target="generateDocuments">{{ $generationStartedAt ? 'Generate Missing Documents' : 'Generate Documents' }}</span>

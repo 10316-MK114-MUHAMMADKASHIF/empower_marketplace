@@ -204,7 +204,7 @@ new class extends Component
                                 {{ $order->finance_processed_at ? 'Processed' : 'Mark processed' }}
                             </button>
                         </td>
-                        <td class="px-5 py-3.5 text-right whitespace-nowrap space-x-3">
+                        <td data-tour="row-actions" class="px-5 py-3.5 text-right whitespace-nowrap space-x-3">
                             <a href="{{ route('admin.orders.order-form', $order) }}" target="_blank" rel="noopener" class="text-xs font-bold text-[#0b9ed0] hover:underline">Order form</a>
                             <button type="button" wire:click="resendOrderForm({{ $order->id }})" wire:loading.attr="disabled" wire:target="resendOrderForm({{ $order->id }})"
                                 class="text-xs font-bold text-[#117a51] hover:underline disabled:opacity-50">Resend to Finance</button>

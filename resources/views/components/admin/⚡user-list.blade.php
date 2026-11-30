@@ -275,7 +275,7 @@ new class extends Component
                         </td>
                         <td class="px-5 py-3.5 text-empower-text">{{ $user->email }}</td>
                         <td class="px-5 py-3.5 text-empower-text capitalize">{{ $user->role->value }}</td>
-                        <td class="px-5 py-3.5 text-empower-text" data-user-packages>
+                        <td class="px-5 py-3.5 text-empower-text" data-user-packages data-tour="row-packages">
                             @php($groups = $this->packageGroups[$user->id] ?? [])
                             @forelse($groups as $group)
                                 <div class="{{ $loop->first ? '' : 'mt-2' }}" data-practice-group>

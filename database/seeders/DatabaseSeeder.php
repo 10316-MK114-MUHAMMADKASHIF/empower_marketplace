@@ -31,6 +31,24 @@ class DatabaseSeeder extends Seeder
             'role' => UserRole::Admin,
         ]);
 
+        // Team admins: they sign in with this temporary password and must choose their own on
+        // first login (RequirePasswordChange).
+        $temporaryPassword = 'Empower@2026!';
+
+        foreach ([
+            'Mitchell Brie' => 'mbrie@empowerhcp.com',
+            'Abdullah Jahangir' => 'abdullahjahangir@carecloud.com',
+            'Adnan Ali' => 'adnanali2@carecloud.com',
+            'Lorraine' => 'lorraine@empowerhcp.com',
+        ] as $name => $email) {
+            User::updateOrCreate(['email' => $email], [
+                'name' => $name,
+                'role' => UserRole::Admin,
+                'password' => $temporaryPassword,
+                'must_change_password' => true,
+            ]);
+        }
+
         // Sample client user for local development
         // User::factory()->create([
         //     'name' => 'Test Client',
