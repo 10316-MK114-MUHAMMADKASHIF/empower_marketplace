@@ -81,5 +81,5 @@
 </div>
 
 <div class="footer">
-    {{ $practice?->name ?? '' }} &bull; HR Policy Manual &bull; Generated {{ $generatedAt->format('m/d/Y') }} &bull; CONFIDENTIAL
+    {{ $practice?->name ?? '' }} &bull; HR Policy Manual &bull; Effective {{ config('documents.effective_date') }} &bull; Created {{ $generatedAt->format('m/d/Y') }} &bull; CONFIDENTIAL
 </div>

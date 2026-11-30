@@ -91,5 +91,5 @@
 </div>
 
 <div class="footer">
-    {{ $practice?->name ?? '' }} &bull; OSHA Safety Plan &bull; Generated {{ $generatedAt->format('m/d/Y') }} &bull; CONFIDENTIAL
+    {{ $practice?->name ?? '' }} &bull; OSHA Safety Plan &bull; Effective {{ config('documents.effective_date') }} &bull; Created {{ $generatedAt->format('m/d/Y') }} &bull; CONFIDENTIAL
 </div>

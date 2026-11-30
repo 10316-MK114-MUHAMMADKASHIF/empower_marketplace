@@ -4,6 +4,9 @@ namespace App\Services;
 
 class CompliancePdfGenerator
 {
+    /** The brand logo on every manual's cover (public/images). */
+    public const BRAND_LOGO = 'Empower x CareCloud 2 1 logo updated 30-11-26.png';
+
     /** RGB colors lifted directly from the source Word templates. */
     private const COLOR_TEAL_BAR = [168, 217, 219]; // A8D9DB
 
@@ -24,7 +27,7 @@ class CompliancePdfGenerator
      * side accent bar, centered practice logo, title, officer block), a running
      * header on every following page, and a generated Table of Contents.
      *
-     * @param  array{title: string, logoPath: ?string, officerLabel: string, officerName: string, officerEmail: string, officerPhone: string, date: string}|null  $manual
+     * @param  array{title: string, logoPath: ?string, officerLabel: string, officerName: string, officerEmail: string, officerPhone: string, date: string, effectiveDate?: string}|null  $manual
      */
     public function generate(string $html, string $ownerPassword, ?array $manual = null): string
     {
@@ -107,7 +110,7 @@ class CompliancePdfGenerator
      * branding), rather than relying on PhpWord's lossy conversion of Word's
      * floating logo/text boxes — which is what drifted from the original design.
      *
-     * @param  array{title: string, logoPath: ?string, officerLabel: string, officerName: string, officerEmail: string, officerPhone: string, date: string}  $manual
+     * @param  array{title: string, logoPath: ?string, officerLabel: string, officerName: string, officerEmail: string, officerPhone: string, date: string, effectiveDate?: string}  $manual
      */
     private function drawCoverPage(CompliancePdf $pdf, array $manual): void
     {
@@ -120,10 +123,17 @@ class CompliancePdfGenerator
         $pdf->setFillColorArray(self::COLOR_NAVY);
         $pdf->Rect(10.94, 261.55, 2.23, 5.12, 'F');
 
-        // Brand header: eHCP logo + manual title + gold rule (cover-only "first page" header).
-        $brandLogo = storage_path('app/templates/ehcp-logo.png');
-        if (file_exists($brandLogo)) {
-            $pdf->Image($brandLogo, 13.41, 13.05, 44.36, 17.29);
+        // Brand header: Empower x CareCloud logo + manual title + gold rule (cover-only "first
+        // page" header). Fit into the band the old eHCP logo used (13.05–30.34mm), keeping the
+        // image's own proportions so a wider logo isn't stretched.
+        $brandLogo = public_path('images/'.self::BRAND_LOGO);
+        $dimensions = file_exists($brandLogo) ? @getimagesize($brandLogo) : false;
+        if ($dimensions !== false && $dimensions[0] > 0 && $dimensions[1] > 0) {
+            [$logoWidth, $logoHeight] = [60.0, 60.0 * $dimensions[1] / $dimensions[0]];
+            if ($logoHeight > 17.29) {
+                [$logoWidth, $logoHeight] = [17.29 * $dimensions[0] / $dimensions[1], 17.29];
+            }
+            $pdf->Image($brandLogo, 13.41, 13.05 + ((17.29 - $logoHeight) / 2), $logoWidth, $logoHeight);
         }
         $pdf->setTextColorArray(self::COLOR_ACCENT_BLUE);
         $pdf->setFont('helvetica', 'B', 13);
@@ -149,7 +159,9 @@ class CompliancePdfGenerator
         $pdf->setTextColorArray(self::COLOR_ACCENT_BLUE);
         $pdf->setFont('helvetica', 'B', 11);
         $pdf->setXY(0, 182);
-        $pdf->Cell($pageWidth, 8, 'Date:  '.$manual['date'], 0, 0, 'C');
+        $pdf->Cell($pageWidth, 7, 'Effective Date:  '.($manual['effectiveDate'] ?? config('documents.effective_date')), 0, 0, 'C');
+        $pdf->setXY(0, 189);
+        $pdf->Cell($pageWidth, 7, 'Date Created:  '.$manual['date'], 0, 0, 'C');
 
         $pdf->setTextColorArray(self::COLOR_GREY);
         $pdf->setFont('helvetica', '', 10);
