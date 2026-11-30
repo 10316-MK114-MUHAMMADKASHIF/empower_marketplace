@@ -69,7 +69,9 @@ class AutoUnderReviewTest extends TestCase
             ->assertHasNoErrors();
     }
 
-    public function test_a_professional_submission_goes_straight_to_under_review_and_starts_ai_work(): void
+    /** Submitting moves it to Under Review, but AI document generation waits for the admin's
+     *  "Generate Documents" click on the submission page. */
+    public function test_a_professional_submission_goes_straight_to_under_review_without_generating_documents(): void
     {
         Bus::fake([GenerateComplianceDocument::class, ProcessIntakeUpload::class]);
         [$user, $order] = $this->clientSubmitting('professional');
@@ -79,10 +81,47 @@ class AutoUnderReviewTest extends TestCase
         $submission = $order->intakeSubmission->fresh();
         $this->assertSame(IntakeSubmissionStatus::UnderReview, $submission->status);
         $this->assertNotNull($submission->under_review_started_at);
+        $this->assertNull($submission->documents_generation_started_at);
 
         Bus::assertDispatched(ProcessIntakeUpload::class);
+        Bus::assertNotDispatched(GenerateComplianceDocument::class);
+    }
+
+    public function test_the_admin_generate_documents_button_starts_ai_generation(): void
+    {
+        Bus::fake([GenerateComplianceDocument::class, ProcessIntakeUpload::class]);
+        [$user, $order] = $this->clientSubmitting('professional');
+        $this->submit($user);
+        $admin = User::factory()->admin()->create();
+
+        Livewire::actingAs($admin)
+            ->test('admin.submission-detail', ['submission' => $order->intakeSubmission->fresh()])
+            ->assertSeeHtml('data-generate-documents')
+            ->assertSee('Generate Documents')
+            ->call('generateDocuments')
+            ->assertSeeHtml('data-generation-started')
+            ->assertSee('Generate Missing Documents');
+
+        $submission = $order->intakeSubmission->fresh();
+        $this->assertNotNull($submission->documents_generation_started_at);
+        $this->assertSame($admin->id, $submission->documents_generation_started_by);
         Bus::assertDispatched(GenerateComplianceDocument::class, fn ($job) => $job->documentType === DocumentType::ComplianceEthicsManual);
         Bus::assertDispatched(GenerateComplianceDocument::class, fn ($job) => $job->documentType === DocumentType::HipaaPrivacyPolicy);
+        $this->assertDatabaseHas('activity_logs', ['event_type' => 'submission.documents_generation_started', 'user_id' => $admin->id]);
+    }
+
+    public function test_approving_the_submission_does_not_start_ai_generation(): void
+    {
+        Bus::fake([GenerateComplianceDocument::class, ProcessIntakeUpload::class]);
+        [$user, $order] = $this->clientSubmitting('professional');
+        $this->submit($user);
+        $admin = User::factory()->admin()->create();
+
+        Livewire::actingAs($admin)
+            ->test('admin.submission-detail', ['submission' => $order->intakeSubmission->fresh()])
+            ->call('approve');
+
+        Bus::assertNotDispatched(GenerateComplianceDocument::class);
     }
 
     public function test_the_admin_page_no_longer_asks_for_a_manual_start(): void

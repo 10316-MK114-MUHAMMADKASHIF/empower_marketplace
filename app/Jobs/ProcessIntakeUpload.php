@@ -3,13 +3,11 @@
 namespace App\Jobs;
 
 use App\Enums\AiExtractionStatus;
-use App\Enums\DocumentStatus;
-use App\Enums\DocumentType;
 use App\Enums\IntakeUploadType;
 use App\Models\AiUsageLog;
-use App\Models\GeneratedDocument;
 use App\Models\IntakeSubmission;
 use App\Models\IntakeUpload;
+use App\Services\IntakeReviewStarter;
 use App\Support\ManualQuestionSets;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
@@ -114,8 +112,10 @@ class ProcessIntakeUpload implements ShouldQueue
             ->each(function (int $submissionId) {
                 $submission = IntakeSubmission::find($submissionId);
 
-                if ($submission?->allUploadsProcessed()) {
-                    $this->dispatchDocumentGeneration($submission);
+                // AI document generation waits for an admin to click "Generate Documents" on the
+                // submission page; an upload that finishes processing after that click is picked up here.
+                if ($submission?->documents_generation_started_at !== null && $submission->allUploadsProcessed()) {
+                    app(IntakeReviewStarter::class)->dispatchUploadDocuments($submission);
                 }
             });
     }
@@ -772,69 +772,5 @@ PROMPT;
         $decoded = json_decode(trim($content), true);
 
         return is_array($decoded) ? $decoded : ['raw_text' => trim($content)];
-    }
-
-    /**
-     * Generation is driven entirely by which questionnaires the client actually
-     * uploaded — not by package tier. Each uploaded questionnaire type triggers
-     * generation of its one matching manual; an upload with no matching manual
-     * (e.g. a retired/generic intake type) triggers nothing.
-     */
-    private function dispatchDocumentGeneration(IntakeSubmission $submission): void
-    {
-        $order = $submission->order()->with('user.practice.oshaLocations')->first();
-        $oshaLocations = $order->user->practice?->oshaLocations ?? collect();
-
-        $uploadedQuestionnaireTypes = $submission->intakeUploads->map(fn ($u) => $u->upload_type)->unique();
-
-        foreach ($uploadedQuestionnaireTypes as $uploadType) {
-            $docType = DocumentType::forQuestionnaireType($uploadType);
-
-            if ($docType === null) {
-                continue;
-            }
-
-            if ($docType->isPerUpload()) {
-                // Only for uploads that don't already have a *successfully generated* document —
-                // this method re-runs any time allUploadsProcessed() flips back to true, which now
-                // also happens when the client sends one MORE document from the Dashboard well
-                // after the first batch was already reviewed and approved. Without this guard,
-                // that later run would loop over every upload of this type the submission has
-                // ever received and silently regenerate (revoking the approval of) documents that
-                // have nothing to do with what was just uploaded. A Failed or not-yet-existing
-                // document is still (re)dispatched here, same as before — e.g. the admin's
-                // "regenerate extraction" retry action relies on exactly that.
-                $completedUploadIds = GeneratedDocument::where('order_id', $order->id)
-                    ->where('document_type', $docType)
-                    ->where('status', DocumentStatus::Completed)
-                    ->whereNotNull('intake_upload_id')
-                    ->pluck('intake_upload_id');
-
-                $submission->intakeUploads
-                    ->where('upload_type', $uploadType)
-                    ->reject(fn (IntakeUpload $upload) => $completedUploadIds->contains($upload->id))
-                    // An encounter list isn't a policy document to review 1:1 — it feeds the
-                    // Advanced tier's Coding & Documentation Mini Audit report instead (see
-                    // GenerateComplianceDocument::generateAiSynthesizedReport()), dispatched
-                    // separately per-order via the package's included_document_types.
-                    ->reject(fn (IntakeUpload $upload) => $upload->document_category === 'encounter_list')
-                    ->each(fn (IntakeUpload $upload) => GenerateComplianceDocument::dispatch($order, $docType, null, $upload));
-
-                continue;
-            }
-
-            if ($docType->isPerLocation()) {
-                foreach ($oshaLocations as $location) {
-                    GenerateComplianceDocument::dispatch($order, $docType, $location);
-                }
-
-                if ($oshaLocations->isEmpty()) {
-                    // Generate without a location if none configured
-                    GenerateComplianceDocument::dispatch($order, $docType);
-                }
-            } else {
-                GenerateComplianceDocument::dispatch($order, $docType);
-            }
-        }
     }
 }

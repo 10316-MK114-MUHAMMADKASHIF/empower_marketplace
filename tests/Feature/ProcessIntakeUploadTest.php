@@ -389,7 +389,7 @@ class ProcessIntakeUploadTest extends TestCase
             'payment_status' => PaymentStatus::SimulatedPaid,
             'status' => OrderStatus::Paid,
         ]);
-        $submission = IntakeSubmission::factory()->submitted()->create(['order_id' => $order->id]);
+        $submission = IntakeSubmission::factory()->submitted()->create(['documents_generation_started_at' => now(), 'order_id' => $order->id]);
 
         $upload = IntakeUpload::factory()->create([
             'intake_submission_id' => $submission->id,
@@ -415,6 +415,42 @@ class ProcessIntakeUploadTest extends TestCase
         Queue::assertNotPushed(GenerateComplianceDocument::class, function ($job) {
             return $job->documentType === DocumentType::HipaaBusinessAssociateManual;
         });
+    }
+
+    /** AI generation never starts on its own: it waits for "Generate Documents" on the submission page. */
+    public function test_a_processed_upload_waits_for_the_admin_to_click_generate_documents(): void
+    {
+        Queue::fake([GenerateComplianceDocument::class]);
+        Storage::fake('local');
+        Storage::disk('local')->put('uploads/4b/compliance.pdf', 'fake');
+
+        $user = User::factory()->create();
+        Practice::factory()->locked()->create(['user_id' => $user->id]);
+        $package = Package::factory()->create(['slug' => 'essential', 'annual_price' => 999, 'is_active' => true]);
+        $order = Order::factory()->create([
+            'user_id' => $user->id,
+            'package_id' => $package->id,
+            'payment_status' => PaymentStatus::SimulatedPaid,
+            'status' => OrderStatus::Paid,
+        ]);
+        $submission = IntakeSubmission::factory()->submitted()->create(['order_id' => $order->id]);
+
+        $upload = IntakeUpload::factory()->create([
+            'intake_submission_id' => $submission->id,
+            'storage_path' => 'uploads/4b/compliance.pdf',
+            'mime_type' => 'application/pdf',
+            'upload_type' => IntakeUploadType::ComplianceEthicsQuestionnaire,
+            'ai_extraction_status' => AiExtractionStatus::Pending,
+        ]);
+
+        Http::fake([
+            'https://api.openai.com/*' => Http::response($this->openaiResponse('{}')),
+        ]);
+
+        ProcessIntakeUpload::dispatchSync($upload);
+
+        $this->assertSame(AiExtractionStatus::Completed, $upload->fresh()->ai_extraction_status);
+        Queue::assertNotPushed(GenerateComplianceDocument::class);
     }
 
     public function test_does_not_dispatch_generate_jobs_until_all_uploads_complete(): void
@@ -464,8 +500,8 @@ class ProcessIntakeUploadTest extends TestCase
 
         $orderA = Order::factory()->create(['user_id' => $user->id, 'package_id' => $package->id, 'payment_status' => PaymentStatus::SimulatedPaid]);
         $orderB = Order::factory()->create(['user_id' => $user->id, 'package_id' => $package->id, 'payment_status' => PaymentStatus::SimulatedPaid]);
-        $submissionA = IntakeSubmission::factory()->submitted()->create(['order_id' => $orderA->id]);
-        $submissionB = IntakeSubmission::factory()->submitted()->create(['order_id' => $orderB->id]);
+        $submissionA = IntakeSubmission::factory()->submitted()->create(['documents_generation_started_at' => now(), 'order_id' => $orderA->id]);
+        $submissionB = IntakeSubmission::factory()->submitted()->create(['documents_generation_started_at' => now(), 'order_id' => $orderB->id]);
 
         $primaryUpload = IntakeUpload::factory()->create([
             'intake_submission_id' => $submissionA->id,
@@ -555,7 +591,7 @@ class ProcessIntakeUploadTest extends TestCase
             'package_id' => $package->id,
             'payment_status' => PaymentStatus::SimulatedPaid,
         ]);
-        $submission = IntakeSubmission::factory()->submitted()->create(['order_id' => $order->id]);
+        $submission = IntakeSubmission::factory()->submitted()->create(['documents_generation_started_at' => now(), 'order_id' => $order->id]);
 
         $upload = IntakeUpload::factory()->create([
             'intake_submission_id' => $submission->id,
@@ -665,7 +701,7 @@ class ProcessIntakeUploadTest extends TestCase
             'payment_status' => PaymentStatus::SimulatedPaid,
             'status' => OrderStatus::Paid,
         ]);
-        $submission = IntakeSubmission::factory()->submitted()->create(['order_id' => $order->id]);
+        $submission = IntakeSubmission::factory()->submitted()->create(['documents_generation_started_at' => now(), 'order_id' => $order->id]);
 
         $upload1 = IntakeUpload::factory()->create([
             'intake_submission_id' => $submission->id,
@@ -715,7 +751,7 @@ class ProcessIntakeUploadTest extends TestCase
             'payment_status' => PaymentStatus::SimulatedPaid,
             'status' => OrderStatus::Approved,
         ]);
-        $submission = IntakeSubmission::factory()->approved()->create(['order_id' => $order->id]);
+        $submission = IntakeSubmission::factory()->approved()->create(['documents_generation_started_at' => now(), 'order_id' => $order->id]);
 
         $earlierUpload = IntakeUpload::factory()->create([
             'intake_submission_id' => $submission->id,
