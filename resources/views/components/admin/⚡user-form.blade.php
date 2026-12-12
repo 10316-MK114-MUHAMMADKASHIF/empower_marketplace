@@ -403,7 +403,7 @@ new class extends Component
             "oshaLocations.{$index}.safety_coordinator" => 'nullable|string|max:150',
             "oshaLocations.{$index}.cleaning_provider" => 'nullable|string|max:150',
             "oshaLocations.{$index}.cleaning_frequency" => 'nullable|string|max:100',
-            "oshaLocations.{$index}.employees_per_year" => 'nullable|integer|min:0',
+            "oshaLocations.{$index}.employees_per_year" => 'nullable|integer|min:0|max:100000',
             "oshaLocations.{$index}.waste_hauler" => 'nullable|string|max:150',
         ]);
 

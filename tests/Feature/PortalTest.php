@@ -229,6 +229,45 @@ class PortalTest extends TestCase
         ]);
     }
 
+    public function test_the_osha_location_employee_count_must_be_a_whole_number(): void
+    {
+        $user = User::factory()->create();
+
+        Livewire::actingAs($user)->test('portal');
+        $practice = $user->fresh()->practice;
+
+        Livewire::actingAs($user)->test('portal.osha-location-modal', ['practiceId' => $practice->id])
+            ->dispatch('open-osha-modal')
+            ->set('name', 'Main Office')
+            ->set('employeesPerYear', 'lots')
+            ->call('save')
+            ->assertHasErrors(['employeesPerYear'])
+            ->set('employeesPerYear', '12')
+            ->call('save')
+            ->assertHasNoErrors();
+    }
+
+    public function test_checkout_billing_city_state_and_zip_are_format_checked(): void
+    {
+        $package = Package::factory()->create(['slug' => 'professional', 'annual_price' => 1299, 'is_active' => true]);
+
+        $component = fn (string $city, string $state, string $zip) => Livewire::test('portal')
+            ->set('selectedPackageId', $package->id)
+            ->set('billableProviders', 3)
+            ->set('accountName', 'Jane Provider')
+            ->set('accountEmail', 'jane@practice.com')
+            ->set('billingAddress1', '7 Clyde Road')
+            ->set('billingCity', $city)
+            ->set('billingState', $state)
+            ->set('billingZip', $zip)
+            ->call('pay', 'Jane Provider', '4242 4242 4242 4242', '12/99', '123', true);
+
+        $component('Somerset', 'NJ', '0887')->assertHasErrors(['billingZip']);
+        $component('Somerset', 'NJ', 'ABCDE')->assertHasErrors(['billingZip']);
+        $component('Some3rset', 'N1', '08873')->assertHasErrors(['billingCity', 'billingState']);
+        $component("St. John's", 'New Jersey', '08873-1234')->assertHasNoErrors(['billingCity', 'billingState', 'billingZip']);
+    }
+
     // ── Step 1: Payment ─────────────────────────────────────────────────────
 
     public function test_guest_paying_creates_account_practice_and_order(): void

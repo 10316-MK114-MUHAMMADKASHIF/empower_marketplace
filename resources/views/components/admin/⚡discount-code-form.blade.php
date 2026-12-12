@@ -67,7 +67,7 @@ new class extends Component
             'trialDays' => 'required_if:type,'.DiscountType::FreeTrial->value.'|nullable|integer|min:1|max:365',
             'startsAt' => 'nullable|date',
             'expiresAt' => 'nullable|date|after_or_equal:startsAt',
-            'maxUses' => 'nullable|integer|min:1',
+            'maxUses' => 'nullable|integer|min:1|max:1000000',
         ]);
 
         $isPercentage = $this->type === DiscountType::Percentage->value;

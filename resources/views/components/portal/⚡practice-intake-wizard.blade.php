@@ -34,7 +34,9 @@ use Livewire\WithFileUploads;
 
 new class extends Component
 {
-    use WithFileUploads;
+    use WithFileUploads {
+        _uploadErrored as private livewireUploadErrored;
+    }
 
     /** The batch of orders this intake covers — same array the parent portal tracks. */
     public array $orderIds = [];
@@ -240,6 +242,9 @@ new class extends Component
      *  here; a missing value is reported on Continue. */
     public function updated(string $property): void
     {
+        // An answer that was flagged ("Choose one option.") stops being flagged as soon as it is changed.
+        $this->resetErrorBag($property);
+
         if (in_array($property, self::PHONE_FIELDS, true)) {
             $this->{$property} = PhoneNumber::tidy($this->{$property});
             $this->validateOnly($property, [$property => PhoneNumber::rules(required: false)], $this->contactMessages());
@@ -1635,6 +1640,22 @@ new class extends Component
         }
     }
 
+    /**
+     * Checks the logo the moment it is picked. The preview below the picker can only draw PNG and
+     * JPG files, so anything else (or anything too large) is turned away here and dropped instead
+     * of reaching the preview.
+     */
+    public function updatedLogoFile(): void
+    {
+        try {
+            $this->validateOnly('logoFile', ['logoFile' => 'nullable|file|mimes:png,jpg,jpeg|max:2048']);
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            $this->logoFile = null;
+
+            throw $e;
+        }
+    }
+
     public function continueFromLogo(bool $stayOnScreen = false): void
     {
         $this->justSaved = false;
@@ -1732,12 +1753,16 @@ new class extends Component
             $validator = Validator::make(
                 [
                     'legalPracticeName' => $this->legalPracticeName,
+                    'dbaName' => $this->dbaName,
+                    'otherEntities' => $this->otherEntities,
                     'mainPhone' => $this->mainPhone,
                     'mainEmail' => $this->mainEmail,
                     'practiceLocations' => $this->practiceLocations,
                 ],
                 [
                     'legalPracticeName' => 'required|string|max:200',
+                    'dbaName' => 'nullable|string|max:255',
+                    'otherEntities' => 'nullable|string|max:255',
                     'mainPhone' => PhoneNumber::rules(),
                     'mainEmail' => 'required|'.self::EMAIL_RULE,
                     'practiceLocations' => 'required|array|min:1',
@@ -2059,7 +2084,7 @@ new class extends Component
                 $rules['itContactEmail'] = 'required|'.self::EMAIL_RULE;
             }
 
-            $this->validate($rules, $this->contactMessages());
+            $this->validate($rules, ['itMode.required' => 'Choose one option.', 'itMode.in' => 'Choose one option.', ...$this->contactMessages()]);
         }
 
         $this->practice?->update([
@@ -2461,6 +2486,12 @@ new class extends Component
             return;
         }
 
+        if (mb_strlen((string) $response) > 10000) {
+            $this->addError('currentResponse', 'Please keep your answer under 10,000 characters.');
+
+            return;
+        }
+
         $submission = $this->currentSubmission;
 
         // The combo fans its one response out across every real question it absorbs, so each
@@ -2620,12 +2651,33 @@ new class extends Component
     public string $callNotes = '';
 
     /**
+     * Livewire reports a file over its temporary upload limit as "The documentFiles.0 field must
+     * not be greater than 20480 kilobytes". Say what the client can do about it instead.
+     */
+    public function _uploadErrored($name, $errorsInJson, $isMultiple)
+    {
+        if (is_string($name) && (str_starts_with($name, 'documentFiles') || str_starts_with($name, 'categoryFiles') || $name === 'logoFile')) {
+            $this->dispatch('upload:errored', name: $name)->self();
+
+            $message = $name === 'logoFile'
+                ? 'The logo is too large. Use a PNG or JPG image under 2 MB.'
+                : 'That file is too large. Files can be up to 20 MB.';
+
+            throw \Illuminate\Validation\ValidationException::withMessages([$name => $message]);
+        }
+
+        return $this->livewireUploadErrored($name, $errorsInJson, $isMultiple);
+    }
+
+    /**
      * @return array<string, string>
      */
     public function messages(): array
     {
         return [
             'callPhone.regex' => 'Please enter a valid international phone number, digits only (e.g. +15551234567).',
+            'logoFile.mimes' => 'The logo must be a PNG or JPG image.',
+            'logoFile.max' => 'The logo is too large. Use an image under 2 MB.',
         ];
     }
 
@@ -3430,7 +3482,7 @@ new class extends Component
                         <label
                             class="rounded-lg border border-[#dbe4ee] px-3.5 py-1.5 text-xs font-semibold text-[#5d6e7f] hover:bg-[#f4f7fb] cursor-pointer transition-colors">
                             Replace
-                            <input wire:model.live="logoFile" type="file" accept=".png,.jpg,.jpeg,.svg" class="hidden">
+                            <input wire:model.live="logoFile" type="file" accept=".png,.jpg,.jpeg" class="hidden">
                         </label>
                         <button type="button" wire:click="$set('logoFile', null)"
                             class="text-xs font-semibold text-red-600 hover:underline">Remove</button>
@@ -3447,7 +3499,7 @@ new class extends Component
                         <label
                             class="rounded-lg border border-[#dbe4ee] px-3.5 py-1.5 text-xs font-semibold text-[#5d6e7f] hover:bg-[#f4f7fb] cursor-pointer transition-colors">
                             Replace
-                            <input wire:model.live="logoFile" type="file" accept=".png,.jpg,.jpeg,.svg" class="hidden">
+                            <input wire:model.live="logoFile" type="file" accept=".png,.jpg,.jpeg" class="hidden">
                         </label>
                         <button type="button" wire:click="removeLogo" wire:confirm="Remove your practice logo?"
                             class="text-xs font-semibold text-red-600 hover:underline">Remove</button>
@@ -3460,8 +3512,8 @@ new class extends Component
                         class="w-11 h-11 rounded-full bg-white border border-[#dbe4ee] text-[#0b9ed0] flex items-center justify-center mb-1">&#8593;</span>
                     <span class="text-sm text-[#173045]"><strong class="font-semibold text-[#12304f]">Click to upload
                             logo</strong> or drag it here</span>
-                    <span class="text-xs text-[#5d6e7f]">PNG, JPG or SVG &middot; under 500 KB</span>
-                    <input wire:model.live="logoFile" type="file" accept=".png,.jpg,.jpeg,.svg" class="hidden">
+                    <span class="text-xs text-[#5d6e7f]">PNG or JPG &middot; under 2 MB</span>
+                    <input wire:model.live="logoFile" type="file" accept=".png,.jpg,.jpeg" class="hidden">
                 </label>
                 @endif
                 @error('logoFile') <p class="mt-2 text-xs text-red-600">{{ $message }}</p> @enderror
@@ -3568,13 +3620,13 @@ new class extends Component
                     <div>
                         <label class="block text-sm font-semibold text-[#31465b] mb-1.5">DBA <span
                                 class="text-xs font-normal text-[#8592a1]">(if any)</span></label>
-                        <input wire:model="dbaName" type="text" @readonly($this->practice?->isPartnerLocked('dba_name'))
+                        <input wire:model="dbaName" type="text" maxlength="255" @readonly($this->practice?->isPartnerLocked('dba_name'))
                             class="w-full rounded-xl border border-[#dbe4ee] {{ $this->practice?->isPartnerLocked('dba_name') ? 'bg-[#f0f4f8] cursor-not-allowed' : 'bg-[#f8fbfd]' }} px-4 py-2.5 text-sm text-[#173045] focus:outline-none focus:ring-2 focus:ring-[#0b9ed0] focus:border-transparent transition">
                     </div>
                     <div>
                         <label class="block text-sm font-semibold text-[#31465b] mb-1.5">Other entities <span
                                 class="text-xs font-normal text-[#8592a1]">(if any)</span></label>
-                        <input wire:model="otherEntities" type="text"
+                        <input wire:model="otherEntities" type="text" maxlength="255"
                             class="w-full rounded-xl border border-[#dbe4ee] bg-[#f8fbfd] px-4 py-2.5 text-sm text-[#173045] focus:outline-none focus:ring-2 focus:ring-[#0b9ed0] focus:border-transparent transition">
                     </div>
                     <div>
@@ -4573,7 +4625,7 @@ new class extends Component
                         wire:key="response-field-{{ $currentQuestionId }}">
                         <label for="qText" class="block text-sm font-semibold text-[#173045] mb-1.5">Practice response
                             <span class="text-red-500">*</span></label>
-                        <textarea wire:model="currentResponse" x-on:input="text = $event.target.value" id="qText"
+                        <textarea wire:model="currentResponse" maxlength="10000" x-on:input="text = $event.target.value" id="qText"
                             rows="8" placeholder="Describe your practice's process&hellip;"
                             class="w-full rounded-xl border {{ $errors->has('currentResponse') ? 'border-red-400' : 'border-[#dbe4ee]' }} bg-[#f8fbfd] px-4 py-2.5 text-sm text-[#173045] leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#0b9ed0] focus:border-transparent transition"></textarea>
                         @error('currentResponse') <p class="mt-1 text-xs text-red-600">{{ $message }}</p> @enderror
@@ -4788,7 +4840,7 @@ new class extends Component
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4">
                     <div>
                         <label class="block text-xs font-bold text-[#31465b] mb-1.5">Phone number</label>
-                        <input wire:model="callPhone" type="tel" placeholder="+1 555 123 4567"
+                        <input wire:model="callPhone" type="tel" placeholder="+15551234567" maxlength="16" inputmode="tel"
                             class="w-full rounded-xl border border-[#dbe4ee] bg-[#f8fbfd] px-3.5 py-2.5 text-sm text-[#173045] focus:outline-none focus:ring-2 focus:ring-[#0b9ed0] focus:border-transparent transition">
                         @error('callPhone') <p class="mt-1 text-xs text-red-600">{{ $message }}</p> @enderror
                     </div>

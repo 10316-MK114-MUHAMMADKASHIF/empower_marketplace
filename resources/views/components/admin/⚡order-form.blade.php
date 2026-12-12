@@ -50,7 +50,7 @@ new class extends Component
     {
         $this->validate([
             'status' => 'required|in:'.implode(',', array_map(fn ($case) => $case->value, OrderStatus::cases())),
-            'amountPaid' => 'nullable|numeric|min:0',
+            'amountPaid' => 'nullable|numeric|min:0|max:99999999',
             'paymentReference' => 'nullable|string|max:255',
             'notes' => 'nullable|string|max:2000',
             'billingCycle' => 'required|in:'.($this->monthlyAvailable ? 'annual,monthly' : 'annual'),

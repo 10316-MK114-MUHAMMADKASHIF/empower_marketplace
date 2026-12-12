@@ -842,6 +842,42 @@ class PracticeIntakeWizardTest extends TestCase
         $this->assertDatabaseHas('practices', ['user_id' => $user->id, 'name' => 'CCH Clinic', 'specialty' => 'Cardiology']);
     }
 
+    public function test_a_logo_that_is_not_a_png_or_jpg_is_turned_away_instead_of_breaking_the_preview(): void
+    {
+        $user = User::factory()->create();
+        Practice::factory()->create(['user_id' => $user->id]);
+        $order = $this->makeEssentialOrder($user);
+
+        Livewire::actingAs($user)
+            ->test('portal.practice-intake-wizard', ['orderIds' => [$order->id]])
+            ->set('screen', 'b_logo')
+            ->set('logoFile', UploadedFile::fake()->create('notes.txt', 1, 'text/plain'))
+            ->assertHasErrors(['logoFile'])
+            ->assertSet('logoFile', null)
+            ->assertSee('The logo must be a PNG or JPG image.')
+            ->set('logoFile', UploadedFile::fake()->image('logo.png', 40, 40))
+            ->assertHasNoErrors();
+    }
+
+    public function test_dba_and_other_entities_are_length_checked_instead_of_failing_in_the_database(): void
+    {
+        $user = User::factory()->create();
+        Practice::factory()->create(['user_id' => $user->id]);
+        $order = $this->makeEssentialOrder($user);
+
+        Livewire::actingAs($user)
+            ->test('portal.practice-intake-wizard', ['orderIds' => [$order->id]])
+            ->set('screen', 't_practice')
+            ->set('legalPracticeName', 'Clinic LLC')
+            ->set('dbaName', str_repeat('a', 256))
+            ->set('otherEntities', str_repeat('b', 256))
+            ->set('mainPhone', '(555) 555-5555')
+            ->set('mainEmail', 'office@clinic.test')
+            ->set('practiceLocations', ['1 Main St'])
+            ->call('continueFromPractice')
+            ->assertHasErrors(['dbaName', 'otherEntities']);
+    }
+
     public function test_partner_supplied_practice_details_cannot_be_changed_in_the_wizard(): void
     {
         $user = User::factory()->create();
@@ -855,7 +891,7 @@ class PracticeIntakeWizardTest extends TestCase
             ->set('screen', 't_practice')
             ->assertSet('mainPhone', '(345) 345-3561')
             // The inputs themselves are rendered read-only.
-            ->assertSeeHtml('wire:model="dbaName" type="text" readonly')
+            ->assertSeeHtml('wire:model="dbaName" type="text" maxlength="255" readonly')
             ->set('legalPracticeName', 'Clinic LLC')
             ->set('dbaName', 'Changed')
             ->set('mainPhone', '(555) 555-5555')

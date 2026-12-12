@@ -65,7 +65,9 @@ use Livewire\WithFileUploads;
 
 new class extends Component
 {
-    use WithFileUploads;
+    use WithFileUploads {
+        _uploadErrored as private livewireUploadErrored;
+    }
 
     public int $step = 1;
 
@@ -460,6 +462,8 @@ new class extends Component
         if (! $submission || $submission->status !== IntakeSubmissionStatus::Draft) {
             return;
         }
+
+        $this->resetErrorBag('step3DocumentFile');
 
         $this->validate([
             'step3DocumentFile' => 'required|file|mimes:pdf,jpg,jpeg,png,docx|max:20480',
@@ -1470,6 +1474,8 @@ new class extends Component
             return;
         }
 
+        $this->resetErrorBag('additionalDocumentFile');
+
         $this->validate([
             'additionalDocumentFile' => 'required|file|mimes:pdf,jpg,jpeg,png,docx|max:20480',
         ]);
@@ -1565,9 +1571,9 @@ new class extends Component
             'selectedPackageId' => 'required|exists:packages,id',
             'billableProviders' => 'required|integer|min:1|max:9999',
             'billingAddress1' => 'required|string|max:255',
-            'billingCity' => 'required|string|max:100',
-            'billingState' => 'required|string|max:50',
-            'billingZip' => 'required|string|max:20',
+            'billingCity' => ['required', 'string', 'max:100', "regex:/^[\p{L}\s.'-]+$/u"],
+            'billingState' => ['required', 'string', 'max:50', "regex:/^[\p{L}\s.'-]+$/u"],
+            'billingZip' => ['required', 'string', 'regex:/^\d{5}(-\d{4})?$/'],
         ];
 
         if (auth()->guest()) {
@@ -1712,6 +1718,27 @@ new class extends Component
     /**
      * @return array<string, string>
      */
+    /**
+     * Livewire reports a file that is too big for its temporary upload as "The step3DocumentFile
+     * field must not be greater than 20480 kilobytes". Say it the way the rest of the page does.
+     */
+    public function _uploadErrored($name, $errorsInJson, $isMultiple)
+    {
+        $labels = [
+            'step3DocumentFile' => 'That file is too large. Files can be up to 20 MB.',
+            'additionalDocumentFile' => 'That file is too large. Files can be up to 20 MB.',
+            'logoFile' => 'The logo is too large. Use an image under 2 MB.',
+        ];
+
+        if (is_string($name) && isset($labels[$name])) {
+            $this->dispatch('upload:errored', name: $name)->self();
+
+            throw \Illuminate\Validation\ValidationException::withMessages([$name => $labels[$name]]);
+        }
+
+        return $this->livewireUploadErrored($name, $errorsInJson, $isMultiple);
+    }
+
     public function messages(): array
     {
         return [
@@ -1719,7 +1746,19 @@ new class extends Component
             // The markup turns this one into "Log in" / "reset your password" links (spec §5).
             'accountEmail.unique' => self::EMAIL_TAKEN,
             'cardName.regex' => 'Please enter a valid name using letters only.',
+            'billingCity.regex' => 'Enter a valid city name.',
+            'billingState.regex' => 'Enter a valid state, like NJ or New Jersey.',
+            'billingZip.regex' => 'Enter a 5-digit ZIP code, like 08873 (or ZIP+4, like 08873-1234).',
+            'certifyChecked.accepted' => 'Please tick the box to confirm your certification before submitting.',
             'termsAccepted.accepted' => 'Please agree to the Terms & Conditions before completing payment.',
+            'step3DocumentFile.max' => 'That file is too large. Files can be up to 20 MB.',
+            'step3DocumentFile.mimes' => 'Upload a PDF, Word (.docx), JPG or PNG file.',
+            'step3DocumentFile.uploaded' => 'That file could not be uploaded. Please try again.',
+            'additionalDocumentFile.max' => 'That file is too large. Files can be up to 20 MB.',
+            'additionalDocumentFile.mimes' => 'Upload a PDF, Word (.docx), JPG or PNG file.',
+            'additionalDocumentFile.uploaded' => 'That file could not be uploaded. Please try again.',
+            'logoFile.max' => 'The logo is too large. Use an image under 2 MB.',
+            'logoFile.mimes' => 'The logo must be a PNG or JPG image.',
         ];
     }
 
