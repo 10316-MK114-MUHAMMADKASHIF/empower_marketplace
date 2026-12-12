@@ -48,6 +48,7 @@ use App\Services\EmpowerPaymentApiClient;
 use App\Services\FinanceOrderForms;
 use App\Services\IntakeReviewStarter;
 use App\Services\TrialBillingService;
+use App\Support\UsStates;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
@@ -1570,16 +1571,16 @@ new class extends Component
         $rules = [
             'selectedPackageId' => 'required|exists:packages,id',
             'billableProviders' => 'required|integer|min:1|max:9999',
-            'billingAddress1' => 'required|string|max:255',
-            'billingCity' => ['required', 'string', 'max:100', "regex:/^[\p{L}\s.'-]+$/u"],
-            'billingState' => ['required', 'string', 'max:50', "regex:/^[\p{L}\s.'-]+$/u"],
+            'billingAddress1' => ['required', 'string', 'max:255', 'regex:/[\p{L}\p{N}]/u'],
+            'billingCity' => ['required', 'string', 'max:100', "regex:/^[\p{L}\s.'-]+$/u", 'regex:/\p{L}/u'],
+            'billingState' => ['required', 'string', 'max:50', fn ($attribute, $value, $fail) => UsStates::code($value) === null ? $fail('Choose a US state.') : null],
             'billingZip' => ['required', 'string', 'regex:/^\d{5}(-\d{4})?$/'],
         ];
 
         if (auth()->guest()) {
             $rules = array_merge($rules, [
-                'accountName' => 'required|string|max:100|regex:/^[\p{L}\s.\'-]+$/u',
-                'accountEmail' => 'required|email:rfc,filter|max:150|unique:users,email',
+                'accountName' => ['required', 'string', 'min:2', 'max:100', "regex:/^[\p{L}\s.'-]+$/u"],
+                'accountEmail' => ['required', 'email:rfc,filter', 'regex:/^\S+$/', 'max:150', 'unique:users,email'],
             ]);
         }
 
@@ -1746,8 +1747,24 @@ new class extends Component
             // The markup turns this one into "Log in" / "reset your password" links (spec §5).
             'accountEmail.unique' => self::EMAIL_TAKEN,
             'cardName.regex' => 'Please enter a valid name using letters only.',
-            'billingCity.regex' => 'Enter a valid city name.',
-            'billingState.regex' => 'Enter a valid state, like NJ or New Jersey.',
+            'cardName.required' => 'Enter the name on the card.',
+            'accountName.required' => 'Enter your name.',
+            'accountName.min' => 'Your name must be at least 2 characters.',
+            'accountName.max' => 'Your name can be up to 100 characters.',
+            'accountEmail.required' => 'Enter your email address.',
+            'accountEmail.email' => 'Enter a valid email address with a domain extension, like name@example.com.',
+            'accountEmail.regex' => 'An email address cannot contain spaces.',
+            'accountEmail.max' => 'Your email address can be up to 150 characters.',
+            'billableProviders.required' => 'Enter how many billable providers you have.',
+            'billableProviders.integer' => 'Enter a whole number of providers.',
+            'billableProviders.min' => 'Enter at least 1 provider.',
+            'billableProviders.max' => 'Enter 9,999 providers or fewer.',
+            'billingAddress1.required' => 'Enter your billing address.',
+            'billingAddress1.regex' => 'Enter a real street address.',
+            'billingCity.required' => 'Enter your city.',
+            'billingState.required' => 'Choose your state.',
+            'billingZip.required' => 'Enter your ZIP code.',
+            'billingCity.regex' => 'Enter a valid city name, using letters, spaces, periods, apostrophes and hyphens only.',
             'billingZip.regex' => 'Enter a 5-digit ZIP code, like 08873 (or ZIP+4, like 08873-1234).',
             'certifyChecked.accepted' => 'Please tick the box to confirm your certification before submitting.',
             'termsAccepted.accepted' => 'Please agree to the Terms & Conditions before completing payment.',
@@ -1786,8 +1803,27 @@ new class extends Component
         }
     }
 
+    /** Leading/trailing spaces are removed from what the visitor typed (when they pay), and a state
+     *  autofilled as "New Jersey" is kept as "NJ". */
+    private function tidyCheckoutText(?string $property = null): void
+    {
+        // While the visitor is still typing only the state is touched; trimming a name or
+        // address mid-keystroke would swallow the space they are about to type after a word.
+        if ($property === null) {
+            foreach (['accountName', 'accountEmail', 'billingAddress1', 'billingCity', 'billingState', 'billingZip'] as $field) {
+                $this->{$field} = trim((string) $this->{$field});
+            }
+        }
+
+        if ($property === null || $property === 'billingState') {
+            $this->billingState = UsStates::code($this->billingState) ?? $this->billingState;
+        }
+    }
+
     public function updated(string $property): void
     {
+        $this->tidyCheckoutText($property);
+
         $paymentFields = ['selectedPackageId', 'accountName', 'accountEmail', 'billableProviders', 'billingAddress1', 'billingCity', 'billingState', 'billingZip'];
         $profileFields = ['practiceName', 'practiceAddress', 'specialty', 'logoFile'];
 
@@ -1836,6 +1872,8 @@ new class extends Component
      */
     private function validateBillingAndCardFields(string $cardName, string $cardNumber, string $cardExpiry, string $cardCvc, ?array $cloverCard = null): void
     {
+        $this->tidyCheckoutText();
+        $cardName = trim($cardName);
         $this->resetErrorBag();
         $this->cardErrors = [];
 
@@ -3405,7 +3443,7 @@ $progressPct = match (true) {
                             <button type="button" wire:click="decrementProviders" aria-label="Fewer providers" @disabled($providersLocked)
                                 class="h-10 w-10 rounded-lg border border-empower-border text-navy font-bold hover:bg-page disabled:opacity-40 disabled:cursor-not-allowed">&minus;</button>
                             <input id="partner-billable-providers" wire:model.live="billableProviders" type="number"
-                                min="0" max="9999" aria-label="Billable providers" @readonly($providersLocked)
+                                min="1" max="9999" step="1" aria-label="Billable providers" @readonly($providersLocked)
                                 class="w-24 rounded-lg border border-empower-border {{ $providersLocked ? 'bg-[#f0f4f8] cursor-not-allowed' : 'bg-white' }} px-2 py-2 text-center text-sm font-semibold text-[#173045]">
                             <button type="button" wire:click="incrementProviders" aria-label="More providers" @disabled($providersLocked)
                                 class="h-10 w-10 rounded-lg border border-empower-border text-navy font-bold hover:bg-page disabled:opacity-40 disabled:cursor-not-allowed">&plus;</button>
@@ -3752,7 +3790,7 @@ $progressPct = match (true) {
                 <div class="flex items-center gap-2 flex-shrink-0">
                     <button type="button" wire:click="decrementProviders" aria-label="Fewer providers"
                         class="h-9 w-9 rounded-lg border border-empower-border text-navy font-bold hover:bg-page transition-colors">&minus;</button>
-                    <input wire:model.live="billableProviders" type="number" min="0" max="9999"
+                    <input wire:model.live="billableProviders" type="number" min="1" max="9999" step="1" inputmode="numeric"
                         aria-label="Billable providers"
                         class="w-16 text-center rounded-lg border border-empower-border bg-[#f8fbfd] px-2 py-2 text-sm text-empower-text focus:outline-none focus:ring-2 focus:ring-accent focus:border-transparent transition">
                     <button type="button" wire:click="incrementProviders" aria-label="More providers"
@@ -3777,7 +3815,7 @@ $progressPct = match (true) {
         @endphp
         <div x-data="{
                     @if($cloverFields) ...cloverCardFields(@js($cloverConfig)), cloverCard: null, @endif
-                    cardNameValid: false, cardNumberValid: false, cardExpiryError: '', cardCvcValid: false, showTerms: false, termsAccepted: false,
+                    cardNameValid: false, cardNameTouched: false, cardNumberValid: false, cardExpiryError: '', cardCvcValid: false, showTerms: false, termsAccepted: false,
                     msaOpened: @js(session()->has(CareCloudMsaController::SESSION_KEY)),
                 }"
             @if($cloverFields) x-init="mountCardFields()" @endif
@@ -3801,9 +3839,12 @@ $progressPct = match (true) {
                             class="text-red-500">*</span></label>
                     <input x-ref="cardName" type="text" placeholder="Jane Provider" maxlength="255"
                         x-on:input="cardNameValid = /^[\p{L}\s.'-]+$/u.test($el.value.trim())"
+                        x-on:blur="cardNameTouched = true"
                         class="w-full rounded-xl border border-empower-border bg-[#f8fbfd] px-4 py-2.5 text-sm text-empower-text focus:outline-none focus:ring-2 focus:ring-accent focus:border-transparent transition">
-                    @error('cardName') <p x-show="!cardNameValid" class="mt-1 text-xs text-red-600">{{ $message }}
+                    @error('cardName') <p wire:key="card-name-error" x-show="!cardNameValid" class="mt-1 text-xs text-red-600">{{ $message }}
                     </p>
+                    @else
+                    <p wire:key="card-name-hint" x-show="cardNameTouched && ! cardNameValid" x-cloak class="mt-1 text-xs text-red-600">Enter the name on the card, using letters, spaces, periods, apostrophes and hyphens only.</p>
                     @enderror
                 </div>
                 @if($cloverFields)
@@ -3897,9 +3938,13 @@ $progressPct = match (true) {
                     <div>
                         <label class="block text-sm font-semibold text-[#31465b] mb-1.5">State <span
                                 class="text-red-500">*</span></label>
-                        <input wire:model.live="billingState" type="text" placeholder="NJ or New Jersey" required
-                            maxlength="50" data-ac-field="billingState"
-                            class="w-full rounded-xl border {{ $errors->has('billingState') ? 'border-red-400' : 'border-empower-border' }} bg-[#f8fbfd] px-4 py-2.5 text-sm text-empower-text focus:outline-none focus:ring-2 focus:ring-accent focus:border-transparent transition">
+                        <select wire:model.live="billingState" required data-ac-field="billingState" autocomplete="address-level1"
+                            class="w-full rounded-xl border {{ $errors->has('billingState') ? 'border-red-400' : 'border-empower-border' }} bg-[#f8fbfd] px-3 py-2.5 text-sm text-empower-text focus:outline-none focus:ring-2 focus:ring-accent focus:border-transparent transition">
+                            <option value="">Select state</option>
+                            @foreach(UsStates::STATES as $stateCode => $stateName)
+                            <option value="{{ $stateCode }}">{{ $stateCode }} &ndash; {{ $stateName }}</option>
+                            @endforeach
+                        </select>
                         @error('billingState') <p class="mt-1 text-xs text-red-600">{{ $message }}</p> @enderror
                     </div>
                     <div>
@@ -3916,8 +3961,8 @@ $progressPct = match (true) {
             <div class="mt-auto pt-5 flex justify-end">
                 <button
                     @if($cloverFields)
-                    {{-- A fresh one-time token per attempt; the card is checked by Clover before the terms popup. --}}
-                    x-on:click="cloverCard = await cardToken(); if (! cloverCard) return; $wire.validatePayment({{ $cardArgs }}, cloverCard).then((valid) => { if (valid) { showTerms = true } else { cloverCard = null } })"
+                    {{-- A fresh one-time token per attempt; the card is checked by Clover before the terms popup. When the card isn't ready, the other fields are still checked so every problem shows at once. --}}
+                    x-on:click="cloverCard = await cardToken(); if (! cloverCard) { await $wire.validatePayment({{ $cardArgs }}, null); return; } $wire.validatePayment({{ $cardArgs }}, cloverCard).then((valid) => { if (valid) { showTerms = true } else { cloverCard = null } })"
                     @else
                     x-on:click="$wire.validatePayment({{ $cardArgs }}).then((valid) => { if (valid) showTerms = true })"
                     @endif

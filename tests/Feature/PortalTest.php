@@ -247,6 +247,63 @@ class PortalTest extends TestCase
             ->assertHasNoErrors();
     }
 
+    public function test_every_checkout_sign_up_field_is_checked_on_the_server(): void
+    {
+        $package = Package::factory()->create(['slug' => 'professional', 'annual_price' => 1299, 'is_active' => true]);
+
+        $pay = fn (array $over = [], string $cardName = 'Jane Provider') => Livewire::test('portal')
+            ->set('selectedPackageId', $package->id)
+            ->set('billableProviders', $over['billableProviders'] ?? 3)
+            ->set('accountName', $over['accountName'] ?? 'Jane Provider')
+            ->set('accountEmail', $over['accountEmail'] ?? 'jane@practice.com')
+            ->set('billingAddress1', $over['billingAddress1'] ?? '7 Clyde Road')
+            ->set('billingCity', $over['billingCity'] ?? 'Somerset')
+            ->set('billingState', $over['billingState'] ?? 'NJ')
+            ->set('billingZip', $over['billingZip'] ?? '08873')
+            ->call('pay', $cardName, '4242 4242 4242 4242', '12/99', '123', true);
+
+        $pay(['accountName' => 'J'])->assertHasErrors(['accountName']);
+        $pay(['accountName' => 'Jane 99'])->assertHasErrors(['accountName']);
+        $pay(['accountName' => str_repeat('a', 101)])->assertHasErrors(['accountName']);
+        $pay(['accountEmail' => 'jane@practice'])->assertHasErrors(['accountEmail']);
+        $pay(['accountEmail' => 'jane smith@practice.com'])->assertHasErrors(['accountEmail']);
+        $pay(['accountEmail' => str_repeat('a', 145).'@x.com'])->assertHasErrors(['accountEmail']);
+        $pay(['billableProviders' => 0])->assertHasErrors(['billableProviders']);
+        $pay(['billableProviders' => -2])->assertHasErrors(['billableProviders']);
+        $pay(['billingAddress1' => '   '])->assertHasErrors(['billingAddress1']);
+        $pay(['billingAddress1' => '###'])->assertHasErrors(['billingAddress1']);
+        $pay(['billingAddress1' => str_repeat('a', 256)])->assertHasErrors(['billingAddress1']);
+        $pay(['billingCity' => '123'])->assertHasErrors(['billingCity']);
+        $pay(['billingCity' => '...'])->assertHasErrors(['billingCity']);
+        $pay(['billingState' => 'Narnia'])->assertHasErrors(['billingState']);
+        $pay(['billingState' => 'ZZ'])->assertHasErrors(['billingState']);
+        $pay(['billingZip' => '1234'])->assertHasErrors(['billingZip']);
+        $pay(['billingZip' => '12345-678'])->assertHasErrors(['billingZip']);
+        $pay([], '')->assertHasErrors(['cardName']);
+        $pay([], 'Jane 99')->assertHasErrors(['cardName']);
+    }
+
+    public function test_valid_names_cities_states_and_zips_are_accepted_at_checkout(): void
+    {
+        $package = Package::factory()->create(['slug' => 'professional', 'annual_price' => 1299, 'is_active' => true]);
+
+        $component = Livewire::test('portal')
+            ->set('selectedPackageId', $package->id)
+            ->set('billableProviders', 1)
+            ->set('accountName', "  Mary-Jane O'Brien Jr.  ")
+            ->set('accountEmail', 'mary.jane@practice.com')
+            ->set('billingAddress1', '12 N. Main St, Suite 4')
+            ->set('billingCity', 'St. Louis')
+            ->set('billingState', 'Missouri')
+            ->set('billingZip', '12345-6789');
+
+        // A state typed or autofilled as its full name is kept as its 2-letter code.
+        $component->assertSet('billingState', 'MO');
+
+        $component->call('validatePayment', "Mary-Jane O'Brien", '4242424242424242', '12/99', '123')
+            ->assertHasNoErrors(['accountName', 'accountEmail', 'billableProviders', 'billingAddress1', 'billingCity', 'billingState', 'billingZip', 'cardName']);
+    }
+
     public function test_checkout_billing_city_state_and_zip_are_format_checked(): void
     {
         $package = Package::factory()->create(['slug' => 'professional', 'annual_price' => 1299, 'is_active' => true]);

@@ -31,6 +31,39 @@ class AuthTest extends TestCase
 
     // --- Login page ---
 
+    public function test_the_carecloud_and_talkehr_sign_in_forms_check_what_was_typed(): void
+    {
+        config(['services.empower_sso_api.providers' => ['talkehr' => 'https://talkehr.test', 'carecloud' => 'https://cch.test/login']]);
+        Http::fake();
+
+        foreach (['plainaddress', 'jane@practice', 'jane smith@practice.com', str_repeat('a', 250).'@x.com'] as $bad) {
+            Livewire::test('auth.login-form')
+                ->call('selectSsoProvider', 'carecloud')
+                ->set('ssoUsername', $bad)
+                ->set('ssoPassword', 'secret')
+                ->call('loginViaSso')
+                ->assertHasErrors(['ssoUsername']);
+        }
+
+        Livewire::test('auth.login-form')
+            ->call('selectSsoProvider', 'carecloud')
+            ->set('ssoUsername', '')
+            ->set('ssoPassword', '')
+            ->call('loginViaSso')
+            ->assertHasErrors(['ssoUsername', 'ssoPassword'])
+            ->assertSee('Enter your email address.');
+
+        Livewire::test('auth.login-form')
+            ->call('selectSsoProvider', 'talkehr')
+            ->set('ssoUsername', '   ')
+            ->set('ssoPassword', 'secret')
+            ->call('loginViaSso')
+            ->assertHasErrors(['ssoUsername'])
+            ->assertSee('Enter your username.');
+
+        Http::assertNothingSent();
+    }
+
     public function test_login_page_renders(): void
     {
         $this->withoutVite()

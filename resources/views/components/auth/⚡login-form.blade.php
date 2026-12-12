@@ -404,10 +404,19 @@ new class extends Component
      */
     public function loginViaSso(EmpowerSsoApiClient $client): void
     {
+        $this->ssoUsername = trim($this->ssoUsername);
+
         try {
             $this->validate([
-                'ssoUsername' => $this->ssoProvider === 'carecloud' ? 'required|email' : 'required|string',
+                'ssoUsername' => $this->ssoProvider === 'carecloud'
+                    ? ['required', 'email:rfc,filter', 'regex:/^\S+$/', 'max:255']
+                    : ['required', 'string', 'max:100'],
                 'ssoPassword' => 'required|string',
+            ], [
+                'ssoUsername.required' => $this->ssoProvider === 'carecloud' ? 'Enter your email address.' : 'Enter your username.',
+                'ssoUsername.email' => 'Enter a valid email address with a domain extension, like name@example.com.',
+                'ssoUsername.regex' => 'An email address cannot contain spaces.',
+                'ssoPassword.required' => 'Enter your password.',
             ]);
         } catch (ValidationException $e) {
             $this->dispatch('toast', message: $this->ssoProvider === 'carecloud' ? 'Please enter your email and password.' : 'Please enter your username and password.', type: 'error');
