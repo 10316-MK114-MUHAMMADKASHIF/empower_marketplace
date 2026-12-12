@@ -249,18 +249,18 @@ new class extends Component
             <h1>Accounts</h1>
         </div>
         <div class="pgact">
-            <div class="seg" role="radiogroup" aria-label="Domain">
+            <div data-tour="domain" class="seg" role="radiogroup" aria-label="Domain">
                 @foreach (['all' => 'All domains', 'talkehr' => 'talkEHR', 'cch' => 'CareCloud', 'marketplace' => 'Marketplace'] as $id => $label)
                     <button type="button" role="radio" aria-checked="{{ $domain === $id ? 'true' : 'false' }}" wire:click="$set('domain', '{{ $id }}')">{{ $label }}<span class="n">{{ $id === 'all' ? $all->count() : $all->where('source', $id)->count() }}</span></button>
                 @endforeach
             </div>
             <a class="btn" href="{{ route('admin.intake-reminders') }}">Intake Reminders</a>
-            <button type="button" class="btn xl" wire:click="export"><x-au.icon name="download" />Export to Excel</button>
-            <button type="button" class="btn pri" x-on:click="$dispatch('open-account-form', { domain: '{{ $domain === 'all' ? '' : $domain }}' })"><x-au.icon name="plus" />New account</button>
+            <button data-tour="export" type="button" class="btn xl" wire:click="export"><x-au.icon name="download" />Export to Excel</button>
+            <button data-tour="new" type="button" class="btn pri" x-on:click="$dispatch('open-account-form', { domain: '{{ $domain === 'all' ? '' : $domain }}' })"><x-au.icon name="plus" />New account</button>
         </div>
     </div>
 
-    <div class="fbar">
+    <div class="fbar" data-tour="filter">
         <div class="search">
             <x-au.icon name="search" />
             <input class="inp" type="search" placeholder="Search practice ID, name, city or specialty" wire:model.live.debounce.300ms="search" aria-label="Search accounts" autocomplete="off">
@@ -293,7 +293,7 @@ new class extends Component
         </button>
     </div>
 
-    <section class="card tcard">
+    <section class="card tcard" data-tour="table">
         @if ($A->isEmpty())
             <p class="empty">No accounts match these filters.</p>
         @else

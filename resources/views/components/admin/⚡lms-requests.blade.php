@@ -124,7 +124,7 @@ $partners = ['talkehr' => 'talkEHR', 'cch' => 'CareCloud', 'marketplace' => 'Mar
         $practice = $row['practice'];
         $recipient = $approvals->inviteRecipient($practice);
     @endphp
-    <section wire:key="practice-{{ $practice->id }}" data-lms-queue-practice="{{ $practice->id }}"
+    <section wire:key="practice-{{ $practice->id }}" data-lms-queue-practice="{{ $practice->id }}" @if($loop->first) data-tour="queue" @endif
         class="bg-white border border-empower-border rounded-[1.25rem] shadow-[0_18px_50px_rgba(10,32,55,0.08)] overflow-hidden">
         <div class="flex flex-wrap items-start justify-between gap-3 px-5 py-4 border-b border-empower-border">
             <div>

@@ -763,7 +763,7 @@ new class extends Component
             <h1>{{ $a->displayName() }} <span class="bdg up {{ $statusTone }}">{{ $a->status->label() }}</span><span class="bdg dombdg dm-{{ $domainKey }}">{{ $domainLabel }}</span></h1>
             <p class="psub">{{ $p?->specialty ?: 'Practice' }}{{ $p?->specialty ? ' practice' : '' }}. {{ $a->domainLabel() }} {{ $a->isPartner() ? 'SSO' : 'sign-up' }}{{ $planName ? ', '.$planName : '' }}, created {{ $fmt($a->created_at) }}.</p>
         </div>
-        <div class="pgact">
+        <div class="pgact" data-tour="account-actions">
             <button type="button" class="btn" x-on:click="$dispatch('edit-account-form', { accountId: {{ $a->id }} })"><x-au.icon name="edit" />Edit account</button>
             @if ($a->status === AccountStatus::Active)<button type="button" class="btn" wire:click="openStatus('suspended')">Suspend</button>@else<button type="button" class="btn" wire:click="openStatus('active')">Reactivate</button>@endif
             @if ($a->status !== AccountStatus::Inactive)<button type="button" class="btn" wire:click="openStatus('inactive')">Set inactive</button>@endif
@@ -774,7 +774,7 @@ new class extends Component
         <div class="banner"><span>This account is {{ $a->status->value }}{{ $a->status_reason ? ': '.$a->status_reason : '' }}. Its users can't sign in, and reminders are paused.</span><button type="button" class="btn sm" wire:click="openStatus('active')">Reactivate account</button></div>
     @endif
 
-    <section class="card ovw">
+    <section data-tour="overview" class="card ovw">
         <div class="ch"><div><h2>Overview</h2><p>What the practice sees on its My Account overview</p></div><span class="m ovid">Domain <b class="dm-t-{{ $domainKey }}">{{ $domainLabel }}</b><span aria-hidden="true">·</span>Practice ID <b style="color:var(--navy)">{{ $a->pid }}</b></span></div>
         <div class="ocards">
             <div class="oc oc-st"><div class="oh"><span class="oi"><x-au.icon name="users" /></span>Account status</div><span class="opill {{ $intakeTone }}"><i></i>{{ $statusLabel }}</span><p>{{ $ovNote }}</p></div>
@@ -785,7 +785,7 @@ new class extends Component
         <div class="ofoot"><x-au.icon name="clock" /><span>Next annual policy review: <b>{{ $policyReview ? $fmtY($policyReview) : 'set once the intake is approved' }}</b></span></div>
     </section>
 
-    <section class="kpis k4 sm" aria-label="Account figures">
+    <section data-tour="stats" class="kpis k4 sm" aria-label="Account figures">
         <div class="kpi"><div class="kl">Billable providers</div><div class="kvr"><span class="ki"><x-au.icon name="card" /></span><span class="kv">{{ $providers }}</span></div><div class="ks">{{ $planShort ? 'Charged on the '.$planShort.' plan' : 'No plan yet' }}</div></div>
         <div class="kpi"><div class="kl">Users</div><div class="kvr"><span class="ki"><x-au.icon name="users" /></span><span class="kv">{{ $users->count() }}</span></div><div class="ks">{{ $plural($admins, 'admin') }}, {{ $plural($users->count() - $admins, 'client') }}</div></div>
         <div class="kpi"><div class="kl">Last email</div><div class="kvr"><span class="ki"><x-au.icon name="mail" /></span><span class="kv">{{ $lastEmail ? $fmt($lastEmail->sent_at) : '—' }}</span></div><div class="ks">{{ $lastEmail ? $lastEmail->kind.', '.strtolower($rel($lastEmail->sent_at)) : 'None yet' }}</div></div>
@@ -794,7 +794,7 @@ new class extends Component
 
     <div class="dgrid">
         <div class="c8 l12 stackcol">
-            <section class="card">
+            <section data-tour="users" class="card">
                 <div class="ch"><div><h2>Users in this account</h2><p>Users can join the practice any time. Change role or login here, or open a user's settings.</p></div><button type="button" class="btn sm" wire:click="openAddUser"><x-au.icon name="plus" />Add user</button></div>
                 @if ($users->isEmpty())
                     <p class="empty">No users yet. Add the practice admin first.</p>
@@ -822,7 +822,7 @@ new class extends Component
                 @endif
             </section>
 
-            <section class="card ctcard">
+            <section data-tour="team" class="card ctcard">
                 <div class="ch"><div><h2>Compliance team</h2><p>One team for the whole practice, from the intake's Team screen. {{ $teamFilled }} of 5 roles filled.</p></div></div>
                 <div class="cb">
                     @foreach ($teamRoles as $i => [$role, $key])

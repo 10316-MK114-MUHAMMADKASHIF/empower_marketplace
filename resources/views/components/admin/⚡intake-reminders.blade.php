@@ -269,7 +269,7 @@ new class extends Component
             @endforeach
         </div>
     </div>
-    <div class="seg rtabs" role="radiogroup" aria-label="Category" style="margin-bottom:12px">
+    <div data-tour="category" class="seg rtabs" role="radiogroup" aria-label="Category" style="margin-bottom:12px">
         @foreach (\App\Enums\ReminderCategory::cases() as $c)
             <button type="button" role="radio" aria-checked="{{ $k === $c->value ? 'true' : 'false' }}" wire:click="$set('category', '{{ $c->value }}')">{{ $c->label() }}<span class="n">{{ $this->rows->filter(fn ($r) => $r['state']->category === $c->value)->count() }}</span>@unless ($drafts[$c->value]['on'])<span class="toff">Off</span>@endunless @if ($this->isDirty($c->value))<i class="udot" title="Unsaved changes"></i>@endif</button>
         @endforeach
@@ -292,7 +292,7 @@ new class extends Component
             el.dispatchEvent(new Event('input', { bubbles: true }));
         }
     }">
-        <form class="fcard" wire:submit="save" novalidate wire:key="form-{{ $k }}">
+        <form data-tour="schedule" class="fcard" wire:submit="save" novalidate wire:key="form-{{ $k }}">
             <div class="mhead"><h2>{{ $cat->label() }} reminders</h2>@if ($dirty)<span class="bdg b-warn">Unsaved changes</span>@endif</div>
             <p class="fsub">{{ $k === 'draft' ? 'For practices that started the intake but have not submitted it.' : 'For practices whose intake was sent back for corrections and not resubmitted yet.' }} Each reminder goes to the practice's admins and office manager, and is logged with its date.</p>
             <div class="fbody">
@@ -331,7 +331,7 @@ new class extends Component
             </div>
         </form>
 
-        <section class="card rcprev">
+        <section data-tour="preview" class="card rcprev">
             <div class="ch"><div><h2>Preview</h2><p>{{ $sa && $su ? 'As '.$su->name.' at '.$sa->displayName().' would get it' : 'With sample practice details' }}</p></div><button type="button" class="btn sm" wire:click="sendTest" wire:loading.attr="disabled"><x-au.icon name="send" />Send test email</button></div>
             <div class="cb"><div class="email">
                 <div class="emh">
@@ -352,7 +352,7 @@ new class extends Component
         </section>
     </div>
 
-    <section class="card">
+    <section data-tour="due" class="card">
         <div class="ch"><div><h2>{{ $cat->label() }} submissions</h2><p>{{ $plural($L->count(), 'account') }} in {{ $scopeLabel }}, due first. Click a row to open the account.</p></div>
             <div class="ca"><button type="button" class="btn sm pri" wire:click="sendDue" wire:confirm="Send {{ $plural($dueL->count(), 'reminder') }} now?" @disabled(! $dueL->count())><x-au.icon name="send" />Send {{ $dueL->count() }} due {{ $dueL->count() === 1 ? 'reminder' : 'reminders' }}</button></div></div>
         @if ($L->isEmpty())
@@ -388,7 +388,7 @@ new class extends Component
         @endif
     </section>
 
-    <section class="card">
+    <section data-tour="log" class="card">
         <div class="ch"><div><h2>Reminder log</h2><p>Every {{ strtolower($cat->label()) }} reminder sent, with who got it: {{ $plural($n30, 'reminder') }} in the last 30 days. Use it as the record if a practice disputes its charges.</p></div>
             <div class="ca"><button type="button" class="btn sm" wire:click="exportLog" @disabled($log->isEmpty())><x-au.icon name="download" />Export</button></div></div>
         @if ($log->isEmpty())

@@ -11,12 +11,13 @@ const step = (target, title, description, side = 'bottom') => ({
     popover: { title, description, side },
 });
 
-const sidebar = step('sidebar', 'Navigation', 'Everything you manage lives here. The sidebar stays in place on every page.', 'right');
+const sidebar = step('sidebar', 'Navigation', 'Everything you manage lives here. The sidebar stays in place on every page. "Accounts &amp; Users" expands to Dashboard, Accounts, Intake Reminders and Users.', 'right');
 const bell = step('bell', 'Notifications', 'New sign-ups, payments, intake submissions and client replies appear here. Click one to jump straight to it.');
 const account = step('account', 'Your account', 'Manage your profile or log out. You can replay this tour on any page with the "Take a tour" button.');
 
 const search = (what) => step('search', 'Search', `Type to find ${what}. Results update as you type.`);
 const exportStep = (what) => step('export', 'Export to Excel', `Downloads ${what} as a spreadsheet, respecting the filters you've applied.`);
+const domain = step('domain', 'Domain', 'Switch between All domains, talkEHR, CareCloud and Marketplace sign-ups. The figures and list below follow your choice.');
 const table = (description) => step('table', 'The list', description, 'top');
 
 export const TOURS = {
@@ -47,6 +48,43 @@ export const TOURS = {
         step('document-actions', 'Document actions', 'AI generation never starts on its own. Once you\'ve reviewed the answers and uploads, open a document\'s Actions menu and choose Approve for generation. The same menu has Regenerate, Revoke and Delete. When a document is ready, click Approve beside it to release it to the client.', 'left'),
         step('questions', 'Questions for the client', 'Ask the client a question and see every question and answer in one thread. Replies appear here automatically.', 'top'),
         step('decision', 'Review decision', 'Approve to release every ready document to the client at once, or reject with notes explaining what to fix.', 'top'),
+    ],
+    'admin.accounts.dashboard': [
+        sidebar,
+        domain,
+        step('stats', 'Key figures', 'Accounts, billable providers, intake progress and package changes waiting, for the domain you picked. Each card opens the matching list.'),
+        step('plans', 'Plan summary', 'How many accounts are on each Marketplace plan, billed per billable provider. Click a plan to see its accounts.', 'top'),
+        step('waiting', 'Waiting on the practice', 'Accounts whose intake is not started, incomplete or sent back. Send a reminder to one account, or "Send due reminders" for everyone who is due.', 'top'),
+        account,
+    ],
+    'admin.accounts': [
+        sidebar,
+        domain,
+        step('filter', 'Search and filters', 'Search by practice ID, name, city or specialty, then narrow by plan or intake status, show only package requests, or group by plan or domain.'),
+        exportStep('the accounts'),
+        step('new', 'New account', 'Create an account by hand. Accounts from talkEHR and CareCloud arrive by SSO and Marketplace accounts are created at sign-up.'),
+        table('Every account with its plan, people and intake status. Click a row to open the account.'),
+    ],
+    'admin.accounts.show': [
+        sidebar,
+        step('account-actions', 'Account actions', 'Edit the account, or suspend it or set it inactive. Suspended and inactive accounts cannot sign in and their reminders pause.', 'left'),
+        step('overview', 'Overview', 'What the practice sees on its My Account overview: plan, status and domain.'),
+        step('stats', 'At a glance', 'Billable providers, users, the last email sent and how much of the compliance team is filled in.'),
+        step('users', 'Users in this account', 'Change a user\'s role, switch their login on or off, or open their settings. Users can join the practice at any time.', 'top'),
+        step('team', 'Compliance team', 'One team for the whole practice, from the intake\'s Team screen: officers, committee and board, the hotline and IT vendor. Save it here to correct it before documents are generated.', 'top'),
+    ],
+    'admin.intake-reminders': [
+        sidebar,
+        domain,
+        step('category', 'Reminder category', 'Switch between Incomplete and Sent back reminders. Each has its own schedule and email.'),
+        step('schedule', 'Schedule and email', 'Turn reminders on, choose when they go out, and edit the subject and body. Insert merge fields from the chips, then save.', 'top'),
+        step('preview', 'Preview', 'See the email as a real practice would get it before you save.', 'left'),
+        step('due', 'Who is due', 'The accounts in this category, due first. Send one reminder or all due reminders now, or click a row to open the account.', 'top'),
+        step('log', 'Reminder log', 'Every reminder sent and who received it. Export it as a record.', 'top'),
+    ],
+    'admin.lms-requests': [
+        sidebar,
+        step('queue', 'Practices waiting on approval', 'Practices with no LMS admin yet. Approve or decline each member\'s access request, or resend the admin invite. Once a practice has an admin the requests move to them.', 'top'),
     ],
     'admin.orders': [
         sidebar,

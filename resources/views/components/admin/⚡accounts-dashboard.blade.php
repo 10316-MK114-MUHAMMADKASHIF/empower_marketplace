@@ -161,7 +161,7 @@ new class extends Component
             <p class="psub">Plans, accounts and practice intake for {{ $scopeLabel }}, as of {{ now()->format('M j') }}.</p>
         </div>
         <div class="pgact">
-            <div class="seg" role="radiogroup" aria-label="Domain">
+            <div data-tour="domain" class="seg" role="radiogroup" aria-label="Domain">
                 @foreach (['all' => 'All domains', 'talkehr' => 'talkEHR', 'cch' => 'CareCloud', 'marketplace' => 'Marketplace'] as $id => $label)
                     <button type="button" role="radio" aria-checked="{{ $domain === $id ? 'true' : 'false' }}" wire:click="$set('domain', '{{ $id }}')">{{ $label }}<span class="n">{{ $id === 'all' ? $all->count() : $all->where('source', $id)->count() }}</span></button>
                 @endforeach
@@ -169,7 +169,7 @@ new class extends Component
         </div>
     </div>
 
-    <section class="kpis top" aria-label="Key figures">
+    <section data-tour="stats" class="kpis top" aria-label="Key figures">
         <div class="kpi">
             <div class="kl">Accounts</div>
             <div class="kvr"><span class="ki"><x-au.icon name="building" /></span><span class="kv">{{ number_format($A->count()) }}</span></div>
@@ -212,7 +212,7 @@ new class extends Component
     </section>
 
     <div class="dgrid">
-        <section class="card c12">
+        <section data-tour="plans" class="card c12">
             <div class="ch">
                 <div><h2>Plan summary</h2><p>Each account is on one of the four Marketplace plans, billed per billable provider. Click a plan to see its accounts.</p></div>
                 <a class="lnk" href="{{ $accountsUrl() }}">All accounts by plan</a>
@@ -327,7 +327,7 @@ new class extends Component
             </div>
         </section>
 
-        <section class="card c12">
+        <section data-tour="waiting" class="card c12">
             <div class="ch">
                 <div><h2>Submissions waiting on the practice</h2><p>{{ $plural($pending->count(), 'account') }} not started, incomplete or sent back for resubmission. Reminders go to each practice's admins and office manager, on the schedule and email draft set for its category on Intake Reminders. Not started submissions get the invitation only.</p></div>
                 <div class="ca">
