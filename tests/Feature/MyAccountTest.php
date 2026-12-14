@@ -9,6 +9,7 @@ use App\Enums\IntakeSubmissionStatus;
 use App\Enums\PackageTier;
 use App\Enums\PaymentStatus;
 use App\Enums\UserRole;
+use App\Jobs\GenerateComplianceDocument;
 use App\Models\ActivityLog;
 use App\Models\GeneratedDocument;
 use App\Models\IntakeSubmission;
@@ -18,7 +19,9 @@ use App\Models\PaymentLog;
 use App\Models\Practice;
 use App\Models\ReviewerQuestion;
 use App\Models\User;
+use App\Services\ClientActivity;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Bus;
 use Livewire\Livewire;
 use Tests\TestCase;
 
@@ -72,6 +75,166 @@ class MyAccountTest extends TestCase
     public function test_guests_are_sent_home(): void
     {
         $this->get(route('account'))->assertRedirect(route('home'));
+    }
+
+    public function test_signing_in_after_opening_my_account_returns_to_it(): void
+    {
+        $user = User::factory()->create(['password' => 'Secret-Pass-123!']);
+        Order::factory()->create(['user_id' => $user->id, 'payment_status' => PaymentStatus::Paid]);
+
+        $this->get(route('account'))->assertRedirect(route('home'));
+
+        Livewire::test('auth.login-form')
+            ->set('email', $user->email)
+            ->set('password', 'Secret-Pass-123!')
+            ->call('login')
+            ->assertRedirect(route('account'));
+    }
+
+    public function test_one_user_cannot_open_another_users_downloads_by_changing_the_id(): void
+    {
+        [, $order] = $this->client();
+        [$stranger] = $this->client();
+        $document = GeneratedDocument::factory()->completed()->approved()->create(['order_id' => $order->id]);
+
+        $this->actingAs($stranger);
+        $this->get(route('documents.download', $document))->assertForbidden();
+        $this->get(route('intake-submissions.answers', $order->intakeSubmission))->assertForbidden();
+        $this->get(route('orders.receipt', $order))->assertForbidden();
+        $this->get(route('orders.order-form', $order))->assertForbidden();
+    }
+
+    public function test_partner_plan_shows_an_order_form_download_but_card_clients_do_not(): void
+    {
+        [$user, $order] = $this->partnerClient();
+        $this->actingAs($user)->withoutVite()->get(route('account'))
+            ->assertSee('data-order-form', false)
+            ->assertSee(route('orders.order-form', $order), false)
+            ->assertSee('data-invoice-amount', false)
+            ->assertSee('/ month invoice');
+
+        [$cardUser] = $this->client();
+        $this->actingAs($cardUser)->withoutVite()->get(route('account'))
+            ->assertDontSee('data-order-form', false);
+    }
+
+    // --- What's next ---
+
+    public function test_whats_next_shows_after_the_overview_with_zero_of_five_done(): void
+    {
+        [$user] = $this->client();
+
+        $this->actingAs($user)->withoutVite()->get(route('account'))
+            ->assertSeeInOrder(['id="overview"', 'id="next-steps"', 'id="profile"'], false)
+            ->assertSee('0 of 5 done')
+            ->assertSee('Download your documents')
+            ->assertSee('Schedule your annual policy review');
+    }
+
+    public function test_toggling_a_next_step_marks_it_done_and_back(): void
+    {
+        [$user, , $practice] = $this->client();
+
+        Livewire::actingAs($user)->test('account.next-steps')
+            ->call('toggleNextStep', 'sign')
+            ->assertSee('1 of 5 done');
+        $this->assertSame(['sign'], $practice->fresh()->dashboard_next_steps);
+
+        Livewire::actingAs($user)->test('account.next-steps')
+            ->call('toggleNextStep', 'sign')
+            ->assertSee('0 of 5 done');
+        $this->assertSame([], $practice->fresh()->dashboard_next_steps);
+    }
+
+    public function test_mark_next_step_done_is_idempotent(): void
+    {
+        [$user, , $practice] = $this->client([], ['dashboard_next_steps' => ['dl']]);
+
+        Livewire::actingAs($user)->test('account.next-steps')
+            ->call('markNextStepDone', 'dl')
+            ->assertSee('1 of 5 done');
+
+        $this->assertSame(['dl'], $practice->fresh()->dashboard_next_steps);
+    }
+
+    public function test_whats_next_collapses_once_every_step_is_marked(): void
+    {
+        [$user] = $this->client([], ['dashboard_next_steps' => ['dl', 'share', 'sign', 'train', 'review']]);
+
+        Livewire::actingAs($user)->test('account.next-steps')
+            ->assertSee('5 of 5 done')
+            ->assertSee("You're all set for this year.", false)
+            ->assertDontSee('Download sign-off form');
+    }
+
+    public function test_the_dashboard_no_longer_has_whats_next(): void
+    {
+        [$user, $order] = $this->client();
+
+        Livewire::actingAs($user)->test('portal')->set('dashboardOrderId', $order->id)->set('step', 5)
+            ->assertDontSee("What's next", false);
+    }
+
+    public function test_plan_has_a_payments_button_before_the_order_form_that_lists_the_payments(): void
+    {
+        [$user, $order] = $this->partnerClient();
+        $order->update(['paid_at' => now(), 'amount_paid' => 15]);
+
+        $this->actingAs($user)->withoutVite()->get(route('account'))
+            ->assertSeeInOrder(['data-payments-log', 'data-order-form'], false)
+            ->assertSee('data-payments-modal', false)
+            ->assertSee('Initial payment')
+            ->assertSee(route('orders.receipt', $order), false);
+    }
+
+    // --- Documents: request an update ---
+
+    public function test_an_outdated_document_can_be_sent_back_for_an_update_without_running_the_ai(): void
+    {
+        Bus::fake();
+        $admin = User::factory()->create(['role' => UserRole::Admin]);
+        [$user, $order] = $this->client();
+        $document = GeneratedDocument::factory()->completed()->stale()->create(['order_id' => $order->id]);
+
+        Livewire::actingAs($user)->test('account.documents')
+            ->assertSee('Outdated')
+            ->assertSeeHtml('data-request-update')
+            ->call('requestDocumentUpdate', $document->id)
+            ->assertDispatched('toast')
+            ->assertSeeHtml('data-update-requested');
+
+        Bus::assertNotDispatched(GenerateComplianceDocument::class);
+        $this->assertSame($user->id, $document->fresh()->update_requested_by);
+        $this->assertDatabaseHas('activity_logs', ['event_type' => 'document.update_requested']);
+        $this->assertSame('Document update requested', $admin->notifications()->first()?->data['title']);
+    }
+
+    public function test_one_client_cannot_request_an_update_for_anothers_document(): void
+    {
+        [$user] = $this->client();
+        [, $otherOrder] = $this->client();
+        $other = GeneratedDocument::factory()->completed()->stale()->create(['order_id' => $otherOrder->id]);
+
+        Livewire::actingAs($user)->test('account.documents')
+            ->call('requestDocumentUpdate', $other->id)
+            ->assertForbidden();
+
+        $this->assertNull($other->fresh()->update_requested_at);
+    }
+
+    // --- Dashboard = My Account ---
+
+    public function test_the_dashboard_shows_my_account_with_its_side_menu_and_no_old_tabs(): void
+    {
+        [$user, $order] = $this->client();
+
+        Livewire::actingAs($user)->test('portal')->set('dashboardOrderId', $order->id)->set('step', 5)
+            ->assertSeeHtml('data-account-nav="overview"')
+            ->assertSeeHtml('wire:name="account.next-steps"')
+            ->assertSeeHtml('wire:name="account.plan"')
+            ->assertSeeHtml('wire:name="account.documents"')
+            ->assertDontSee('Practice Profile')
+            ->assertDontSeeHtml('data-back-to-portal');
     }
 
     public function test_the_account_menu_has_my_account_upgrade_and_log_out(): void
@@ -219,6 +382,25 @@ class MyAccountTest extends TestCase
             ->assertSeeHtml('data-payment-type="Monthly"');
     }
 
+    public function test_a_partner_client_sees_an_estimated_next_billed_date(): void
+    {
+        $this->travelTo(now()->setDate(2026, 12, 4)->startOfDay());
+        [$user, $order] = $this->partnerClient();
+        // Partner orders carry no billing date (the factory adds one).
+        $order->update(['paid_at' => '2026-10-31 10:00:00', 'next_bill_date' => null]);
+        $this->actingAs($user);
+
+        // Monthly from Oct 31: Nov 30, Dec 31 (counted from the start, so it doesn't drift to the 30th).
+        Livewire::test('account.overview')->assertSee('Dec 31, 2026')->assertSee('estimated');
+
+        $order->update(['billing_cycle' => 'annual']);
+        Livewire::test('account.overview')->assertSee('Oct 31, 2027');
+
+        // A real date from the partner wins.
+        $order->update(['next_bill_date' => '2027-01-15']);
+        Livewire::test('account.overview')->assertSee('Jan 15, 2027')->assertDontSee('estimated');
+    }
+
     // --- My Profile ---
 
     public function test_my_profile_splits_the_name_and_shows_the_user_type(): void
@@ -233,6 +415,7 @@ class MyAccountTest extends TestCase
             ->assertSeeHtml('data-synced-from="talkEHR"')
             ->assertSeeInOrder(['First name', 'Wayne', 'Middle name', 'A', 'Last name', 'Best'])
             ->assertSee('Role (talkEHR)')
+            ->assertDontSee('Specialty')
             ->assertSee('Practice administrator')
             ->assertSee('Empower admins only')
             ->assertSeeHtml('data-user-type="actual"')
@@ -300,6 +483,31 @@ class MyAccountTest extends TestCase
             ->assertDontSee('Regenerate');
     }
 
+    public function test_an_approved_document_shows_the_approval_date_as_updated(): void
+    {
+        [$user, $order] = $this->client();
+        GeneratedDocument::factory()->completed()->approved()->create([
+            'order_id' => $order->id, 'document_type' => DocumentType::ComplianceEthicsManual,
+            'generated_at' => '2026-11-01 09:00:00', 'reviewed_at' => '2026-11-25 09:00:00',
+        ]);
+        $this->actingAs($user);
+
+        Livewire::test('account.documents')->assertSee('Nov 25, 2026')->assertDontSee('Nov 1, 2026');
+    }
+
+    public function test_documents_of_a_submission_sent_back_for_changes_say_so(): void
+    {
+        [$user, $order] = $this->client();
+        GeneratedDocument::factory()->create(['order_id' => $order->id, 'document_type' => DocumentType::HipaaSecurityManual, 'status' => DocumentStatus::Completed]);
+        $order->intakeSubmission->update(['status' => IntakeSubmissionStatus::Rejected, 'submitted_at' => now()]);
+        $this->actingAs($user);
+
+        Livewire::test('account.documents')
+            ->assertSee('Changes requested')
+            ->assertSee('Sent back for changes')
+            ->assertDontSee('Available once the compliance team finishes review');
+    }
+
     /** The poster lives in the Compliance Hotline card and is offered to practices on the Empower
      *  hotline (the poster prints that number) without waiting for the intake to be approved. */
     public function test_hotline_offers_the_poster_before_the_intake_is_approved(): void
@@ -311,8 +519,7 @@ class MyAccountTest extends TestCase
         Livewire::test('account.hotline')
             ->assertSeeHtml('data-hotline-poster')
             ->assertSee('Compliance Hotline Poster')
-            ->assertSeeHtml('href="'.asset('compliance%20hotline%20poster_empower.pdf').'"')
-            ->assertSeeHtml('download="compliance-hotline-poster.pdf"');
+            ->assertSeeHtml('href="'.route('account.hotline-poster').'"');
     }
 
     public function test_hotline_hides_the_poster_for_a_practice_with_its_own_number(): void
@@ -343,13 +550,54 @@ class MyAccountTest extends TestCase
     public function test_practice_information_is_read_only_and_synced_for_partner_practices(): void
     {
         [$user] = $this->partnerClient();
+        $user->practice->update([
+            'specialty' => 'Pediatrics',
+            'fax' => '(555) 010-2200',
+            'phone' => '7676766767',
+            'main_phone' => '5555551010',
+            'main_email' => 'office@riverside.test',
+            'partner_plan' => 'TALK ULTIMATE',
+        ]);
         $this->actingAs($user);
 
         Livewire::test('account.practice-info')
             ->assertSee('Synced from your talkEHR account')
-            ->assertSeeInOrder(['Practice details', 'Legal name', 'Riverside Family Medicine', 'Identifiers', 'talkEHR practice ID', '1011163', 'Contact', 'Main phone', '(646) 209-9461', 'Locations', 'Primary address', 'Account', 'Admin name', 'Jane Provider', 'talkEHR plan'])
+            ->assertSeeInOrder(['Practice details', 'Legal name', 'Riverside Family Medicine', 'Identifiers', 'talkEHR practice ID', '1011163', 'Contact', 'Main phone', '+1 (767) 676-6767', 'Main email', 'office@riverside.test', 'Locations', 'Primary address', 'Account', 'Admin name', 'Jane Provider', 'talkEHR plan', 'TALK ULTIMATE'])
             ->assertSee('3 billable providers')
+            ->assertDontSee('5555551010')
+            ->assertDontSee('Specialty')
+            ->assertDontSee('Pediatrics')
+            ->assertDontSee('Fax')
+            ->assertDontSee('(555) 010-2200')
+            ->assertDontSee('Time zone')
             ->assertDontSee('Edit');
+    }
+
+    public function test_practice_information_shows_the_ein_address_and_other_locations_in_the_standard_format(): void
+    {
+        [$user] = $this->client();
+        $user->practice->update([
+            'tax_id' => '123456789',
+            'address' => '7 Clyde Road,, Somerset, NJ 08873,',
+            'practice_locations' => ['7 Clyde Road, Somerset, NJ 08873', '1 Main St,, Edison, NJ 08817', '9 Oak Ave, Metuchen, NJ 08840'],
+        ]);
+        $this->actingAs($user);
+
+        Livewire::test('account.practice-info')
+            ->assertSee('12-3456789')
+            ->assertSee('7 Clyde Road, Somerset, NJ 08873')
+            ->assertSeeHtmlInOrder(['<span class="block">1 Main St, Edison, NJ 08817</span>', '<span class="block">9 Oak Ave, Metuchen, NJ 08840</span>']);
+
+        $user->practice->update(['practice_locations' => []]);
+        Livewire::test('account.practice-info')->assertSeeHtml('Other locations');
+    }
+
+    public function test_the_hotline_number_shows_with_the_country_code(): void
+    {
+        [$user] = $this->client(practiceAttributes: ['uses_ehcp_hotline' => false, 'compliance_hotline_number' => '(555) 555-0100']);
+        $this->actingAs($user);
+
+        Livewire::test('account.hotline')->assertSee('+1 (555) 555-0100');
     }
 
     public function test_an_email_practice_has_no_partner_rows(): void
@@ -368,7 +616,7 @@ class MyAccountTest extends TestCase
     public function test_adding_a_hotline_number_formats_it_and_flags_the_documents(): void
     {
         [$user, $order, $practice] = $this->client();
-        $document = GeneratedDocument::factory()->completed()->approved()->create(['order_id' => $order->id]);
+        $document = GeneratedDocument::factory()->completed()->approved()->create(['order_id' => $order->id, 'document_type' => DocumentType::ComplianceEthicsManual]);
         $this->actingAs($user);
 
         Livewire::test('account.hotline')
@@ -448,7 +696,7 @@ class MyAccountTest extends TestCase
     public function test_switching_from_the_empower_hotline_to_an_own_number_and_back(): void
     {
         [$user, $order, $practice] = $this->client(practiceAttributes: ['uses_ehcp_hotline' => true, 'compliance_hotline_number' => null]);
-        $document = GeneratedDocument::factory()->completed()->approved()->create(['order_id' => $order->id]);
+        $document = GeneratedDocument::factory()->completed()->approved()->create(['order_id' => $order->id, 'document_type' => DocumentType::ComplianceEthicsManual]);
         $this->actingAs($user);
 
         $component = Livewire::test('account.hotline')
@@ -466,7 +714,8 @@ class MyAccountTest extends TestCase
 
         $document->update(['is_stale' => false, 'stale_reason' => null]);
 
-        $component->call('edit')
+        // The way back is on the main view too, not only inside the edit form.
+        $component->assertSeeHtml('data-hotline-use-empower')
             ->call('useEmpowerHotline')
             ->assertSee(Practice::EMPOWER_HOTLINE_PHONE);
 
@@ -474,6 +723,65 @@ class MyAccountTest extends TestCase
         $this->assertTrue($practice->uses_ehcp_hotline);
         $this->assertNull($practice->compliance_hotline_number);
         $this->assertTrue($document->fresh()->is_stale);
+    }
+
+    public function test_only_a_practice_administrator_can_change_a_partner_practices_hotline(): void
+    {
+        [$user] = $this->partnerClient();
+        $this->actingAs($user);
+
+        // Not flagged as practice admin: read-only, and the actions refuse.
+        Livewire::test('account.hotline')
+            ->assertDontSeeHtml('data-hotline-edit')
+            ->assertDontSeeHtml('data-hotline-use-empower')
+            ->call('edit')->assertForbidden();
+
+        $user->update(['is_practice_admin' => true]);
+        Livewire::test('account.hotline')->assertSeeHtml('data-hotline-edit');
+    }
+
+    public function test_a_hotline_change_asks_for_confirmation_and_logs_old_and_new(): void
+    {
+        [$user] = $this->client(practiceAttributes: ['uses_ehcp_hotline' => true]);
+        $this->actingAs($user);
+
+        Livewire::test('account.hotline')
+            ->call('edit')
+            ->assertSeeHtml('wire:confirm="Documents that show the hotline number will be marked for regeneration')
+            ->set('draft', '5555550100')
+            ->call('save');
+
+        $log = ActivityLog::where('event_type', 'practice.hotline_updated')->sole();
+        $this->assertSame('account', ClientActivity::EVENTS[$log->event_type]);
+        $this->assertStringContainsString('Empower Compliance Hotline '.Practice::EMPOWER_HOTLINE_PHONE.' → (555) 555-0100', $log->description);
+        $this->assertSame(['Empower Compliance Hotline '.Practice::EMPOWER_HOTLINE_PHONE, '(555) 555-0100'], [$log->metadata['old'], $log->metadata['new']]);
+
+        Livewire::test('account.hotline')->call('useEmpowerHotline');
+        $this->assertStringContainsString('(555) 555-0100 → Empower Compliance Hotline', ActivityLog::where('event_type', 'practice.hotline_updated')->latest('id')->first()->description);
+    }
+
+    public function test_only_documents_that_print_the_hotline_are_flagged_and_the_same_number_flags_nothing(): void
+    {
+        [$user, $order] = $this->client(practiceAttributes: ['uses_ehcp_hotline' => false, 'compliance_hotline_number' => '(555) 555-0100']);
+        $prints = GeneratedDocument::factory()->completed()->approved()->create(['order_id' => $order->id, 'document_type' => DocumentType::EmergencyOperationsPlan]);
+        $other = GeneratedDocument::factory()->completed()->approved()->create(['order_id' => $order->id, 'document_type' => DocumentType::HipaaSecurityManual]);
+        $this->actingAs($user);
+
+        // The same number again: nothing flagged, nothing logged.
+        Livewire::test('account.hotline')->call('edit')->set('draft', '5555550100')->call('save');
+        $this->assertFalse($prints->fresh()->is_stale);
+        $this->assertDatabaseMissing('activity_logs', ['event_type' => 'practice.hotline_updated']);
+
+        Livewire::test('account.hotline')->call('edit')->set('draft', '5555550199')->call('save');
+        $this->assertTrue($prints->fresh()->is_stale);
+        $this->assertFalse($other->fresh()->is_stale, 'This manual does not print the hotline.');
+        $this->assertSame(['Emergency Operations Plan'], ActivityLog::where('event_type', 'practice.hotline_updated')->sole()->metadata['flagged_documents']);
+
+        // The compliance team sees which document was flagged and why.
+        $admin = User::factory()->create(['role' => UserRole::Admin]);
+        $this->withoutVite()->actingAs($admin)->get(route('admin.submissions.show', $order->intakeSubmission))
+            ->assertSeeHtml('data-stale-reason')
+            ->assertSee("The practice's compliance hotline changed");
     }
 
     // --- Sign-in & Security ---

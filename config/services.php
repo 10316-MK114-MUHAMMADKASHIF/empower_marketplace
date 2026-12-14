@@ -26,6 +26,24 @@ return [
         'business_name' => env('CLOVER_MTBC_BUSINESS_NAME', config('app.name')),
     ],
 
+    // MTBC's CloverPayAPI (clover-payments-plan.md): the card is entered in Clover's own secure
+    // fields (iframe SDK) and only a one-time token reaches us; save-card keeps it at Clover as a
+    // customer for renewals and trials. Used once all of base_url, secret_key, username, password,
+    // public_key and merchant_id are set; until then checkout keeps the older APIs below.
+    'clover_pay' => [
+        'base_url' => env('CLOVER_PAY_API_BASE_URL'),
+        'secret_key' => env('CLOVER_PAY_API_SECRET_KEY'),
+        'username' => env('CLOVER_PAY_API_USERNAME'),
+        // The plain password MTBC issued; sent as its lowercase SHA-256 hex.
+        'password' => env('CLOVER_PAY_API_PASSWORD'),
+        'business_name' => env('CLOVER_PAY_BUSINESS_NAME'),
+        'application_name' => env('CLOVER_PAY_APPLICATION_NAME', 'Empower Marketplace'),
+        // Browser side: the SDK and the merchant's public (PAKMS) key. Never the private key.
+        'sdk_url' => env('CLOVER_SDK_URL', 'https://checkout.sandbox.dev.clover.com/sdk.js'),
+        'public_key' => env('CLOVER_PUBLIC_KEY'),
+        'merchant_id' => env('CLOVER_MERCHANT_ID'),
+    ],
+
     'empower_payment_api' => [
         'base_url' => env('EMPOWER_PAYMENT_API_BASE_URL'),
         'username' => env('EMPOWER_PAYMENT_API_USERNAME'),
@@ -52,6 +70,12 @@ return [
             'carecloud' => env('EMPOWER_SSO_CCH_LOGIN_URL'),
         ],
         'cch_aes_key' => env('EMPOWER_SSO_CCH_AES_KEY'),
+        // talkEHR (EmpowerSSOAPI): Marketplace's own service login for POST /api/Auth/token, whose
+        // JWT authorises /api/Auth/login (Bearer). Put the plain service password MTBC issued; it is
+        // sent as its SHA-256 digest. Leave all three empty for the older API that needs no token.
+        'talkehr_secret_key' => env('EMPOWER_SSO_API_SECRET_KEY'),
+        'talkehr_client_username' => env('EMPOWER_SSO_API_CLIENT_USERNAME'),
+        'talkehr_client_password' => env('EMPOWER_SSO_API_CLIENT_PASSWORD'),
     ],
 
     'carecloud' => [
@@ -75,19 +99,25 @@ return [
         'student_role_id' => env('MOODLE_STUDENT_ROLE_ID', 5),
         // Login method for provisioned accounts: IOMAD's OpenID Connect plugin (Marketplace single sign-on).
         'auth' => env('MOODLE_AUTH_PLUGIN', 'iomadoidc'),
-        'general_course_ids' => [6, 12, 13, 14, 15, 16, 18],
-        // Courses for each LMS package (gap 5, lms-enrollment-plan.md), as comma-separated Moodle
-        // course ids, e.g. MOODLE_COURSES_PROFESSIONAL="6,12,13". Empty = the general list above,
-        // so nothing changes until the Moodle team sends the per-package course ids.
-        'package_course_ids' => array_map(
-            fn (?string $ids) => array_values(array_filter(array_map('intval', explode(',', (string) $ids)))) ?: null,
-            [
-                'professional' => env('MOODLE_COURSES_PROFESSIONAL'),
-                'advanced' => env('MOODLE_COURSES_ADVANCED'),
-                'complete' => env('MOODLE_COURSES_COMPLETE'),
-            ],
-        ),
         'state_course_ids' => ['TX' => 7, 'NC' => 8, 'NY' => 9, 'IL' => 10, 'CO' => 11],
+
+        // Practice onboarding (v6, lms-practice-onboarding-plan.md): courses by role, not package.
+        // Everyone: the 6 standard courses (C&E, Cybersecurity, Harassment Prevention, HIPAA
+        // Privacy, HIPAA Security, OSHA) + the state course. Admin and Office Manager also get
+        // 13, Role of Compliance Officer.
+        'standard_course_ids' => [6, 12, 14, 15, 16, 18],
+        'role_course_ids' => [
+            'admin' => [13],
+            'office_manager' => [13],
+        ],
+        // Language for new LMS users. Empty = the LMS default (en_us on live). The staging LMS
+        // has no en_us language pack, so it needs MOODLE_USER_LANG=en.
+        'user_lang' => env('MOODLE_USER_LANG'),
+        // v6 SR-03: short name of the LMS user profile field that shows the role picked on the role
+        // screen ("Practice role"). Empty = not sent. Create the field in Moodle first.
+        'role_profile_field' => env('MOODLE_ROLE_PROFILE_FIELD'),
+        // v6 open point: copy the practice's Office Managers on the admin invite (C4) and reminder.
+        'invite_cc_office_managers' => (bool) env('LMS_INVITE_CC_OFFICE_MANAGERS', true),
     ],
 
     'postmark' => [

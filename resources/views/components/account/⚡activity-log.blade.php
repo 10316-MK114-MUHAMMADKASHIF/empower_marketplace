@@ -94,9 +94,10 @@ $tz = ClientActivity::timezoneLabel();
         <div class="flex-1 min-w-[18rem]">
             <h2 id="h-activity" class="text-lg font-semibold text-[#12304f]">Activity Log</h2>
             <p class="text-sm text-[#5d6e7f] mt-0.5">
-                Every sign-in, document action and review update on your account.@if(auth()->user()->is_practice_admin && $practiceName) As practice administrator, you see activity for everyone at {{ $practiceName }}.@endif
+                Every sign-in, document action and review update on your account.@if(auth()->user()->is_practice_admin && ! auth()->user()->isPracticeMember() && $practiceName) As practice administrator, you see activity for everyone at {{ $practiceName }}.@else You see only your own activity.@endif
             </p>
         </div>
+        @unless(auth()->user()->isPracticeMember())
         <div class="flex flex-wrap gap-2">
             @foreach(['csv' => 'Export CSV', 'pdf' => 'Export PDF'] as $format => $label)
             <a href="{{ $this->exportUrl($format) }}" data-activity-export="{{ $format }}"
@@ -106,11 +107,12 @@ $tz = ClientActivity::timezoneLabel();
             </a>
             @endforeach
         </div>
+        @endunless
     </div>
 
     <div class="mt-4 flex items-center gap-2.5 rounded-xl border border-[#e3e8ef] bg-[#f8fafc] px-3.5 py-3 text-[13px] text-[#334155]">
         <svg class="h-4 w-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2" /><path d="M8 11V7a4 4 0 018 0v4" /></svg>
-        <span><strong class="font-semibold">Kept permanently.</strong> Activity entries are never deleted and can't be edited. Export them any time for support or audits.</span>
+        <span><strong class="font-semibold">Kept permanently.</strong> Activity entries are never deleted and can't be edited.@unless(auth()->user()->isPracticeMember()) Export them any time for support or audits.@endunless</span>
     </div>
 
     <div class="mt-4 flex flex-wrap items-end gap-3">

@@ -3,6 +3,8 @@
 namespace App\Services;
 
 use App\Models\ActivityLog;
+use App\Models\Order;
+use App\Models\Practice;
 use App\Models\User;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Carbon;
@@ -37,6 +39,7 @@ class ClientActivity
     /** event_type => type. Anything not listed here stays admin-only. */
     public const EVENTS = [
         'auth.login' => 'signin',
+        'auth.logout' => 'signin',
         'sso.empower_sso_api_login' => 'signin',
         'sso.login_completed' => 'signin',
 
@@ -50,9 +53,10 @@ class ClientActivity
         'account.devices_signed_out' => 'security',
 
         'document.downloaded' => 'documents',
+        'document.hotline_poster_downloaded' => 'documents',
         'intake_answers.downloaded' => 'documents',
-        'document.approved' => 'documents',
-        'documents.approved' => 'documents',
+        'document.approved' => 'review',
+        'documents.approved' => 'review',
         'document.regenerate_requested' => 'documents',
         'upload.additional_document_submitted' => 'documents',
 
@@ -84,6 +88,7 @@ class ClientActivity
         'order.card_updated' => 'account',
         'practice.updated' => 'account',
         'practice.hotline_updated' => 'account',
+        'practice.partner_synced' => 'account',
         'account.user_type_changed' => 'account',
     ];
 
@@ -102,6 +107,31 @@ class ClientActivity
         return new self($user);
     }
 
+    /**
+     * Whose activity this user may see: their own, plus everyone at their practice when they are
+     * the practice administrator. A practice is the partner's practice (same system and ID), so
+     * nobody sees another practice, and a practice without a partner ID is just its one user.
+     *
+     * @return array<int, int>
+     */
+    public function visibleUserIds(): array
+    {
+        $practice = $this->user->practice;
+
+        // A colleague who joined an already set-up practice only ever sees their own activity.
+        if ($this->user->isPracticeMember()) {
+            return [$this->user->id];
+        }
+
+        if (! $this->user->is_practice_admin || blank($practice?->external_practice_id) || blank($practice->source_system)) {
+            return [$this->user->id];
+        }
+
+        return Practice::where('source_system', $practice->source_system)
+            ->where('external_practice_id', $practice->external_practice_id)
+            ->pluck('user_id')->push($this->user->id)->unique()->values()->all();
+    }
+
     /** The user's entries plus anything recorded on their orders (e.g. by the compliance team). */
     public function query(string $type = 'all', string $range = '7', string $search = ''): Builder
     {
@@ -109,12 +139,13 @@ class ClientActivity
             ? array_keys(self::EVENTS)
             : array_keys(array_filter(self::EVENTS, fn (string $t) => $t === $type));
 
-        $orderIds = $this->user->orders()->pluck('id');
+        $userIds = $this->visibleUserIds();
+        $orderIds = Order::whereIn('user_id', $userIds)->pluck('id');
 
         return ActivityLog::query()
             ->with('user')
             ->whereIn('event_type', $events)
-            ->where(fn (Builder $q) => $q->where('user_id', $this->user->id)->orWhereIn('order_id', $orderIds))
+            ->where(fn (Builder $q) => $q->whereIn('user_id', $userIds)->orWhereIn('order_id', $orderIds))
             ->when(self::RANGES[$range] ?? null, fn (Builder $q, int $days) => $q->where('created_at', '>=', now()->subDays($days)))
             ->when(trim($search) !== '', function (Builder $q) use ($search) {
                 $term = '%'.trim($search).'%';

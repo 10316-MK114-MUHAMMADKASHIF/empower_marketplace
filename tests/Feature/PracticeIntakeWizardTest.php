@@ -261,6 +261,42 @@ class PracticeIntakeWizardTest extends TestCase
         $this->assertSame(['CMP-11'], $component->instance()->servicesUsedInPolicyCodes);
     }
 
+    /** The term, then its tooltip: our own, so it opens on tap on phones too (no browser title), and
+     *  moved to <body> with fixed positioning, so no box with hidden overflow clips it. */
+    private function assertTermTooltip(string $html, string $term, string $description): void
+    {
+        $this->assertMatchesRegularExpression(
+            '/<abbr x-ref="term" tabindex="0" aria-describedby="(term-tip-[a-z0-9]+)"[^>]*x-on:click\.stop\.prevent="open \? \(open = false\) : show\(\)"[^>]*>'
+                .preg_quote(e($term), '/').'<\/abbr><template x-teleport="body"><span\s+id="\1" role="tooltip"[^>]*\bfixed\b[^>]*max-w-\[min\(20rem[^>]*>'
+                .preg_quote(e($description), '/').'/',
+            $html,
+            $term,
+        );
+    }
+
+    public function test_each_compliance_role_title_explains_the_role_on_hover_or_tap(): void
+    {
+        $user = User::factory()->create();
+        Practice::factory()->create(['user_id' => $user->id]);
+        $order = $this->makeProfessionalOrder($user);
+
+        $html = Livewire::actingAs($user)
+            ->test('portal.practice-intake-wizard', ['orderIds' => [$order->id]])
+            ->set('screen', 't_officers')
+            ->html();
+
+        foreach ([
+            'HIPAA Privacy Officer' => 'The person who oversees how your practice uses and shares patient information.',
+            'HIPAA Security Officer' => 'The person who protects electronic patient information (ePHI).',
+            'Release of Information Officer' => 'The person who handles requests for copies of patient records',
+            'Compliance Officer' => 'The person who runs your compliance program, as OIG guidance recommends.',
+        ] as $role => $description) {
+            $this->assertTermTooltip($html, $role, $description);
+        }
+
+        $this->assertStringNotContainsString('<abbr tabindex="0" title=', $html, 'No browser-only tooltips: they never show on phones.');
+    }
+
     public function test_glossify_wraps_the_first_mention_of_a_term_with_its_definition(): void
     {
         $user = User::factory()->create();
@@ -271,10 +307,14 @@ class PracticeIntakeWizardTest extends TestCase
 
         $html = $component->instance()->glossify('We also act as a health plan or a healthcare clearinghouse, since many clearinghouses do this.');
 
-        $this->assertStringContainsString('<abbr', $html);
-        $this->assertStringContainsString('title="A company that processes and forwards claims and other data between providers and payers."', $html);
+        $this->assertTermTooltip($html, 'clearinghouse', 'A company that processes and forwards claims and other data between providers and payers.');
         // Only the first mention of "clearinghouse(s)" gets wrapped.
         $this->assertSame(1, substr_count($html, '<abbr'));
+        $this->assertStringEndsWith('</span></template></span>, since many clearinghouses do this.', $html);
+
+        // Special characters in the text stay escaped once, not twice.
+        $html = $component->instance()->glossify('Tom & Jerry\'s OIG list');
+        $this->assertStringStartsWith('Tom &amp; Jerry&#039;s <span', $html);
     }
 
     private function makeEssentialOrder(User $user): Order
@@ -314,6 +354,29 @@ class PracticeIntakeWizardTest extends TestCase
             'payment_status' => PaymentStatus::SimulatedPaid,
             'status' => OrderStatus::Paid,
         ]);
+    }
+
+    // ── Progress header ───────────────────────────────────────────────────
+
+    /** Cassey: show progress as a percentage, without the "x of y done" count or the bar. */
+    public function test_the_header_shows_progress_as_a_percentage_without_the_item_count_or_bar(): void
+    {
+        $user = User::factory()->create();
+        Practice::factory()->create(['user_id' => $user->id]);
+        $order = $this->makeProfessionalOrder($user);
+
+        $component = Livewire::actingAs($user)
+            ->test('portal.practice-intake-wizard', ['orderIds' => [$order->id]])
+            ->call('continueFromIntro');
+
+        ['doneItems' => $done, 'totalItems' => $total] = $component->instance()->chapterProgress;
+        $html = $component->html();
+
+        $this->assertStringContainsString(((int) floor($done / $total * 100)).'% complete', $html);
+        $this->assertStringContainsString('min left', $html);
+        $this->assertMatchesRegularExpression('/Section \d+ of \d+/', $html);
+        $this->assertStringNotContainsString(" of {$total} done", $html);
+        $this->assertStringNotContainsString('h-full bg-[#0b9ed0] transition-all', $html);
     }
 
     // ── Documents screen ──────────────────────────────────────────────────
@@ -759,6 +822,131 @@ class PracticeIntakeWizardTest extends TestCase
 
     // ── Basics: 1) Profile ───────────────────────────────────────────────────
 
+    public function test_partner_supplied_basics_cannot_be_changed_in_the_wizard(): void
+    {
+        $user = User::factory()->create();
+        Practice::factory()->create([
+            'user_id' => $user->id, 'source_system' => 'cch', 'name' => 'CCH Clinic', 'specialty' => 'Cardiology',
+        ]);
+        $order = $this->makeEssentialOrder($user);
+
+        Livewire::actingAs($user)
+            ->test('portal.practice-intake-wizard', ['orderIds' => [$order->id]])
+            ->set('screen', 'b_profile')
+            ->assertSee('data-partner-locked="name"', false)
+            ->set('practiceName', 'Changed By Client')
+            ->set('specialty', 'Dermatology')
+            ->call('continueFromProfile')
+            ->assertHasNoErrors();
+
+        $this->assertDatabaseHas('practices', ['user_id' => $user->id, 'name' => 'CCH Clinic', 'specialty' => 'Cardiology']);
+    }
+
+    public function test_a_logo_that_is_not_a_png_or_jpg_is_turned_away_instead_of_breaking_the_preview(): void
+    {
+        $user = User::factory()->create();
+        Practice::factory()->create(['user_id' => $user->id]);
+        $order = $this->makeEssentialOrder($user);
+
+        Livewire::actingAs($user)
+            ->test('portal.practice-intake-wizard', ['orderIds' => [$order->id]])
+            ->set('screen', 'b_logo')
+            ->set('logoFile', UploadedFile::fake()->create('notes.txt', 1, 'text/plain'))
+            ->assertHasErrors(['logoFile'])
+            ->assertSet('logoFile', null)
+            ->assertSee('The logo must be a PNG or JPG image.')
+            ->set('logoFile', UploadedFile::fake()->image('logo.png', 40, 40))
+            ->assertHasNoErrors();
+    }
+
+    public function test_dba_and_other_entities_are_length_checked_instead_of_failing_in_the_database(): void
+    {
+        $user = User::factory()->create();
+        Practice::factory()->create(['user_id' => $user->id]);
+        $order = $this->makeEssentialOrder($user);
+
+        Livewire::actingAs($user)
+            ->test('portal.practice-intake-wizard', ['orderIds' => [$order->id]])
+            ->set('screen', 't_practice')
+            ->set('legalPracticeName', 'Clinic LLC')
+            ->set('dbaName', str_repeat('a', 256))
+            ->set('otherEntities', str_repeat('b', 256))
+            ->set('mainPhone', '(555) 555-5555')
+            ->set('mainEmail', 'office@clinic.test')
+            ->set('practiceLocations', ['1 Main St'])
+            ->call('continueFromPractice')
+            ->assertHasErrors(['dbaName', 'otherEntities']);
+    }
+
+    public function test_partner_supplied_practice_details_cannot_be_changed_in_the_wizard(): void
+    {
+        $user = User::factory()->create();
+        Practice::factory()->create([
+            'user_id' => $user->id, 'source_system' => 'talkehr', 'dba_name' => 'My Breeze Clinic', 'phone' => '3453453561', 'main_email' => 'office@clinic.test',
+        ]);
+        $order = $this->makeEssentialOrder($user);
+
+        Livewire::actingAs($user)
+            ->test('portal.practice-intake-wizard', ['orderIds' => [$order->id]])
+            ->set('screen', 't_practice')
+            ->assertSet('mainPhone', '(345) 345-3561')
+            // The inputs themselves are rendered read-only.
+            ->assertSeeHtml('wire:model="dbaName" type="text" maxlength="255" readonly')
+            ->set('legalPracticeName', 'Clinic LLC')
+            ->set('dbaName', 'Changed')
+            ->set('mainPhone', '(555) 555-5555')
+            ->set('mainEmail', 'changed@clinic.test')
+            ->set('practiceLocations', ['1 Main St'])
+            ->call('continueFromPractice')
+            ->assertHasNoErrors();
+
+        $this->assertDatabaseHas('practices', [
+            'user_id' => $user->id,
+            'legal_practice_name' => 'Clinic LLC',
+            'dba_name' => 'My Breeze Clinic',
+            'main_phone' => '(345) 345-3561',
+            'main_email' => 'office@clinic.test',
+        ]);
+    }
+
+    public function test_a_field_with_a_blank_or_zero_value_is_never_locked(): void
+    {
+        $practice = Practice::factory()->create([
+            'source_system' => 'cch', 'dba_name' => '', 'fax' => null, 'billable_providers_count' => 0, 'name' => 'CCH Clinic',
+        ]);
+
+        $this->assertFalse($practice->isPartnerLocked('dba_name'));
+        $this->assertFalse($practice->isPartnerLocked('fax'));
+        $this->assertFalse($practice->isPartnerLocked('billable_providers_count'));
+        $this->assertTrue($practice->isPartnerLocked('name'));
+    }
+
+    public function test_blank_partner_details_can_be_filled_in_and_are_read_only_once_filled(): void
+    {
+        $user = User::factory()->create();
+        Practice::factory()->create(['user_id' => $user->id, 'source_system' => 'cch', 'dba_name' => null]);
+        $order = $this->makeEssentialOrder($user);
+
+        $fill = fn (string $dba, string $phone, string $email) => Livewire::actingAs($user)
+            ->test('portal.practice-intake-wizard', ['orderIds' => [$order->id]])
+            ->set('screen', 't_practice')
+            ->set('legalPracticeName', 'Clinic LLC')
+            ->set('dbaName', $dba)
+            ->set('mainPhone', $phone)
+            ->set('mainEmail', $email)
+            ->set('practiceLocations', ['1 Main St'])
+            ->call('continueFromPractice')
+            ->assertHasNoErrors();
+
+        // Blank at first: the client fills them in.
+        $fill('Typed By Client', '(555) 555-5555', 'typed@clinic.test');
+        $this->assertDatabaseHas('practices', ['user_id' => $user->id, 'dba_name' => 'Typed By Client', 'main_phone' => '(555) 555-5555', 'main_email' => 'typed@clinic.test']);
+
+        // Filled now: a later change is ignored.
+        $fill('Second Try', '(777) 777-7777', 'second@clinic.test');
+        $this->assertDatabaseHas('practices', ['user_id' => $user->id, 'dba_name' => 'Typed By Client', 'main_phone' => '(555) 555-5555', 'main_email' => 'typed@clinic.test']);
+    }
+
     public function test_profile_screen_requires_practice_name_and_specialty(): void
     {
         $user = User::factory()->create();
@@ -1129,6 +1317,16 @@ class PracticeIntakeWizardTest extends TestCase
             ->test('portal.practice-intake-wizard', ['orderIds' => [$order->id]])
             ->assertSet('mainPhone', '(732) 555-0148')
             ->assertSet('mainEmail', 'jane@riverside.example');
+    }
+
+    public function test_the_dba_starts_from_the_partner_sign_in(): void
+    {
+        $user = User::factory()->create();
+        Practice::factory()->create(['user_id' => $user->id, 'source_system' => 'talkehr', 'dba_name' => 'Riverside Clinic']);
+
+        Livewire::actingAs($user)
+            ->test('portal.practice-intake-wizard', ['orderIds' => [$this->makeProfessionalOrder($user)->id]])
+            ->assertSet('dbaName', 'Riverside Clinic');
     }
 
     public function test_saved_main_details_win_over_the_partner_sign_in_and_direct_sign_ups_start_with_their_email(): void
@@ -1728,6 +1926,34 @@ class PracticeIntakeWizardTest extends TestCase
             ->assertSet('screen', 'intro')
             ->assertSeeText('about 20')
             ->assertSeeText('Employee manual and encounter list');
+    }
+
+    public function test_the_first_intro_screen_has_a_back_to_checkout_button_that_fires_the_event(): void
+    {
+        $user = User::factory()->create();
+        Practice::factory()->create(['user_id' => $user->id]);
+        $order = $this->makeEssentialOrder($user);
+
+        Livewire::actingAs($user)
+            ->test('portal.practice-intake-wizard', ['orderIds' => [$order->id]])
+            ->assertSet('screen', 'intro')
+            ->assertSee('Back to checkout')
+            ->assertSeeHtml('data-back-to-checkout')
+            ->assertSeeHtml('go-to-payment-step');
+    }
+
+    public function test_the_static_what_you_need_recap_has_no_back_to_checkout_button(): void
+    {
+        $user = User::factory()->create();
+        Practice::factory()->create(['user_id' => $user->id]);
+        $order = $this->makeEssentialOrder($user);
+
+        Livewire::actingAs($user)
+            ->test('portal.practice-intake-wizard', ['orderIds' => [$order->id]])
+            ->set('screen', 'documents')
+            ->call('viewWhatYouNeed')
+            ->assertSet('screen', 'intro')
+            ->assertDontSee('Back to checkout');
     }
 
     public function test_a_later_visit_skips_the_intro_screen(): void

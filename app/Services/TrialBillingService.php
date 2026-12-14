@@ -117,6 +117,8 @@ class TrialBillingService
      */
     public function applyScheduledChanges(Order $order): void
     {
+        app(AccountPlanChange::class)->applyScheduledPackage($order);
+
         if ($order->scheduled_billing_cycle) {
             $from = $order->billing_cycle ?? BillingCycle::Annual;
             $order->update(['billing_cycle' => $order->scheduled_billing_cycle, 'scheduled_billing_cycle' => null]);
@@ -270,7 +272,7 @@ class TrialBillingService
      */
     private function chargeStoredCard(Order $order, float $amount): ChargeResult
     {
-        if (! $order->clover_card_token) {
+        if (! $order->hasSavedCard()) {
             return new ChargeResult(success: false, declineMessage: 'No payment method is on file for this subscription.');
         }
 
@@ -278,6 +280,25 @@ class TrialBillingService
             return new ChargeResult(success: false, declineMessage: 'The card on file has expired. Please update your payment details.');
         }
 
+        $billingAddress = $order->billing_address ?? [];
+
+        // Saved at Clover (CloverPayAPI): charged by customer id, no card data involved at all.
+        if (filled($order->clover_customer_id)) {
+            return app(CloverPayApiClient::class)->chargeSavedCard(
+                [
+                    'name' => $billingAddress['name'] ?? $order->card_holder_name ?? $order->user->name,
+                    'address1' => $billingAddress['address1'] ?? '',
+                    'city' => $billingAddress['city'] ?? '',
+                    'state' => $billingAddress['state'] ?? '',
+                    'zip' => $billingAddress['zip'] ?? '',
+                ],
+                $order->package->name,
+                $amount,
+                $order->clover_customer_id,
+            );
+        }
+
+        // Older subscriptions, saved with the Empower Payment API before CloverPayAPI.
         try {
             $card = $this->client->detokenize($order->clover_card_token);
         } catch (EmpowerPaymentApiException $e) {
@@ -285,8 +306,6 @@ class TrialBillingService
 
             return new ChargeResult(success: false, declineMessage: 'Could not retrieve the saved card. Please try again or update your payment details.');
         }
-
-        $billingAddress = $order->billing_address ?? [];
 
         $result = $this->client->charge([
             'name' => $billingAddress['name'] ?? $order->user->name,

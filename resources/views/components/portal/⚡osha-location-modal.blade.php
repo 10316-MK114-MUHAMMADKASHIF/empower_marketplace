@@ -39,7 +39,7 @@ new class extends Component
 
     public bool $offersTbScreening = false;
 
-    #[Validate('nullable|string|max:20')]
+    #[Validate('nullable|integer|min:0|max:100000', message: 'Enter the number of employees as a whole number.')]
     public string $employeesPerYear = '';
 
     #[Validate('nullable|string|max:150')]
@@ -230,7 +230,7 @@ new class extends Component
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                     <label class="block text-sm font-semibold text-[#31465b] mb-1.5">How many employees are employed during a calendar year?</label>
-                    <input wire:model="employeesPerYear" type="text"
+                    <input wire:model="employeesPerYear" type="text" inputmode="numeric" maxlength="6"
                         class="w-full rounded-xl border border-[#dbe4ee] bg-[#f8fbfd] px-4 py-2.5 text-sm text-[#173045] focus:outline-none focus:ring-2 focus:ring-[#009bde] focus:border-transparent transition">
                 </div>
                 <div>

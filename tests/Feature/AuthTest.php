@@ -4,10 +4,13 @@ namespace Tests\Feature;
 
 use App\Enums\UserRole;
 use App\Mail\ResetPasswordMail;
+use App\Models\ActivityLog;
+use App\Models\GeneratedDocument;
 use App\Models\Order;
 use App\Models\Package;
 use App\Models\Practice;
 use App\Models\User;
+use App\Services\ClientActivity;
 use App\Services\MtbcCardCipher;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\ConnectionException;
@@ -27,6 +30,39 @@ class AuthTest extends TestCase
     use RefreshDatabase;
 
     // --- Login page ---
+
+    public function test_the_carecloud_and_talkehr_sign_in_forms_check_what_was_typed(): void
+    {
+        config(['services.empower_sso_api.providers' => ['talkehr' => 'https://talkehr.test', 'carecloud' => 'https://cch.test/login']]);
+        Http::fake();
+
+        foreach (['plainaddress', 'jane@practice', 'jane smith@practice.com', str_repeat('a', 250).'@x.com'] as $bad) {
+            Livewire::test('auth.login-form')
+                ->call('selectSsoProvider', 'carecloud')
+                ->set('ssoUsername', $bad)
+                ->set('ssoPassword', 'secret')
+                ->call('loginViaSso')
+                ->assertHasErrors(['ssoUsername']);
+        }
+
+        Livewire::test('auth.login-form')
+            ->call('selectSsoProvider', 'carecloud')
+            ->set('ssoUsername', '')
+            ->set('ssoPassword', '')
+            ->call('loginViaSso')
+            ->assertHasErrors(['ssoUsername', 'ssoPassword'])
+            ->assertSee('Enter your email address.');
+
+        Livewire::test('auth.login-form')
+            ->call('selectSsoProvider', 'talkehr')
+            ->set('ssoUsername', '   ')
+            ->set('ssoPassword', 'secret')
+            ->call('loginViaSso')
+            ->assertHasErrors(['ssoUsername'])
+            ->assertSee('Enter your username.');
+
+        Http::assertNothingSent();
+    }
 
     public function test_login_page_renders(): void
     {
@@ -178,6 +214,130 @@ class AuthTest extends TestCase
             'name' => 'Riverside Family Medicine',
             'address' => '742 Evergreen Terrace, Springfield, IL, 62704',
         ]);
+    }
+
+    public function test_sso_login_saves_the_partner_profile_details_and_my_account_shows_them(): void
+    {
+        $identity = [
+            'external_user_id' => '544109',
+            'email' => 'jane@practice.com',
+            'first_name' => 'Jane',
+            'middle_name' => 'Marie',
+            'last_name' => 'Provider',
+            'npi' => '6563426454',
+            'title' => 'MD',
+            'practices' => [['id' => '1011163', 'name' => 'Riverside Family Medicine', 'user_name' => 'JANE']],
+            'selected_practice_id' => '1011163',
+            'practice' => [
+                'id' => '1011163',
+                'name' => 'Riverside Family Medicine',
+                'phone' => '5555551010',
+                'fax' => '5555551011',
+                'dba' => 'Riverside Clinic',
+                'practice_type' => 'Individual',
+                'group_npi' => '1234567893',
+                'tax_id' => '223549493',
+                'admins' => [],
+            ],
+        ];
+        // Answers with whatever $identity holds at the time, so the second sign-in sees the changes.
+        Http::fake([
+            config('services.empower_sso_api.providers.talkehr').'/api/Auth/Login' => function () use (&$identity) {
+                return Http::response(['success' => true, 'data' => $identity]);
+            },
+        ]);
+
+        $signIn = fn () => Livewire::test('auth.login-form')
+            ->call('selectSsoProvider', 'talkehr')
+            ->set('ssoUsername', '1163testing')
+            ->set('ssoPassword', 'secret')
+            ->call('loginViaSso')
+            ->assertHasNoErrors();
+
+        $signIn();
+
+        $user = User::where('email', 'jane@practice.com')->first();
+        $this->assertSame(['Marie', '6563426454', 'MD'], [$user->middle_name, $user->npi, $user->title]);
+        $this->assertDatabaseHas('practices', [
+            'user_id' => $user->id,
+            'fax' => '5555551011',
+            'dba_name' => 'Riverside Clinic',
+            'practice_type' => 'Individual',
+            'npi_number' => '1234567893',
+            'tax_id' => '223549493',
+        ]);
+
+        // Next sign-in: partner-owned details are refreshed, but a DBA the client typed in the
+        // intake wizard is kept.
+        $user->practice->update(['dba_name' => 'Typed By Client']);
+        $identity['title'] = 'DO';
+        $identity['practice']['practice_type'] = 'Group';
+        $identity['practice']['dba'] = 'Partner DBA';
+        auth()->logout();
+
+        $signIn();
+
+        $this->assertSame('DO', $user->fresh()->title);
+        $this->assertSame('Group', $user->practice->fresh()->practice_type);
+        $this->assertSame('Typed By Client', $user->practice->fresh()->dba_name);
+
+        $this->withoutVite()->actingAs($user->fresh())->get(route('account'))
+            ->assertOk()
+            ->assertSee('Marie')
+            ->assertSee('6563426454')
+            ->assertSee('22-3549493')
+            ->assertDontSee('5555551011')
+            ->assertSee('1234567893');
+    }
+
+    public function test_a_later_sign_in_updates_changed_details_flags_the_manuals_and_logs_old_and_new(): void
+    {
+        $identity = [
+            'external_user_id' => '544109', 'email' => 'jane@practice.com', 'first_name' => 'Jane', 'last_name' => 'Provider',
+            'practices' => [['id' => '1011163', 'name' => 'Riverside Family Medicine', 'user_name' => 'JANE']],
+            'selected_practice_id' => '1011163',
+            'practice' => [
+                'id' => '1011163', 'name' => 'Riverside Family Medicine', 'phone' => '5555551010', 'tax_id' => '223549493',
+                'address' => ['street' => '742 Evergreen Terrace', 'city' => 'Springfield', 'state' => 'IL', 'zip' => '62704'],
+                'admins' => [],
+            ],
+        ];
+        Http::fake([
+            config('services.empower_sso_api.providers.talkehr').'/api/Auth/Login' => function () use (&$identity) {
+                return Http::response(['success' => true, 'data' => $identity]);
+            },
+        ]);
+        $signIn = fn () => Livewire::test('auth.login-form')
+            ->call('selectSsoProvider', 'talkehr')->set('ssoUsername', '1163testing')->set('ssoPassword', 'secret')->call('loginViaSso')->assertHasNoErrors();
+
+        $signIn();
+        $user = User::where('email', 'jane@practice.com')->first();
+        $user->practice->update(['is_profile_locked' => true]);
+        $document = GeneratedDocument::factory()->completed()->create([
+            'order_id' => Order::factory()->create(['user_id' => $user->id])->id,
+        ]);
+
+        // Same details again: nothing flagged, nothing logged.
+        auth()->logout();
+        $signIn();
+        $this->assertFalse($document->fresh()->is_stale);
+        $this->assertDatabaseMissing('activity_logs', ['event_type' => 'practice.partner_synced']);
+
+        $identity['practice']['name'] = 'Riverside Family Clinic';
+        $identity['practice']['tax_id'] = '999999999';
+        $identity['practice']['address']['street'] = '1 New Road';
+        auth()->logout();
+        $signIn();
+
+        $practice = $user->practice->fresh();
+        $this->assertSame(['Riverside Family Clinic', '999999999', '1 New Road, Springfield, IL, 62704'], [$practice->name, $practice->tax_id, $practice->address]);
+        $this->assertTrue($document->fresh()->is_stale);
+
+        $log = ActivityLog::where('event_type', 'practice.partner_synced')->sole();
+        $this->assertSame('account', ClientActivity::EVENTS[$log->event_type]);
+        $this->assertStringContainsString('Practice name: Riverside Family Medicine → Riverside Family Clinic', $log->description);
+        $this->assertStringContainsString('Tax ID (EIN): 223549493 → 999999999', $log->description);
+        $this->assertSame('223549493', $log->metadata['changes']['Tax ID (EIN)']['old']);
     }
 
     public function test_sso_login_signs_in_an_existing_user_matched_by_email(): void
@@ -622,7 +782,15 @@ class AuthTest extends TestCase
 
     public function test_sso_login_stores_the_partner_identity_and_practice_link(): void
     {
-        $this->fakeEmpowerSsoApi($this->ssoPayload());
+        $this->fakeEmpowerSsoApi($this->ssoPayload([
+            'practice_phone' => '7676766767',
+            'practice' => [
+                'phone' => '5555551010',
+                'email' => 'office@riverside.test',
+                'plan_description' => 'TALK ULTIMATE',
+                'billable_provider_count' => 15,
+            ],
+        ]));
 
         $this->ssoLogin('talkehr');
 
@@ -631,7 +799,41 @@ class AuthTest extends TestCase
         $this->assertTrue($user->is_practice_admin);
         $this->assertSame('talkehr', $user->practice->source_system);
         $this->assertSame('1011163', $user->practice->external_practice_id);
-        $this->assertSame('5555551010', $user->practice->phone);
+        $this->assertSame('7676766767', $user->practice->phone);
+        $this->assertSame('office@riverside.test', $user->practice->main_email);
+        $this->assertSame('TALK ULTIMATE', $user->practice->partner_plan);
+        $this->assertSame(15, $user->practice->billable_providers_count);
+    }
+
+    public function test_returning_partner_login_refreshes_practice_phone_email_and_plan(): void
+    {
+        $user = User::factory()->create(['email' => 'jane@practice.com', 'external_id' => '544109']);
+        $practice = Practice::factory()->create([
+            'user_id' => $user->id,
+            'source_system' => 'talkehr',
+            'external_practice_id' => '1011163',
+            'phone' => 'old phone',
+            'main_email' => 'old@practice.com',
+            'partner_plan' => 'OLD PLAN',
+            'billable_providers_count' => 2,
+        ]);
+        $this->fakeEmpowerSsoApi($this->ssoPayload([
+            'practice_phone' => '7676766767',
+            'practice' => [
+                'phone' => '5555551010',
+                'email' => 'office@riverside.test',
+                'plan_description' => 'TALK ULTIMATE',
+                'billable_provider_count' => 15,
+            ],
+        ]));
+
+        $this->ssoLogin();
+
+        $practice->refresh();
+        $this->assertSame('7676766767', $practice->phone);
+        $this->assertSame('office@riverside.test', $practice->main_email);
+        $this->assertSame('TALK ULTIMATE', $practice->partner_plan);
+        $this->assertSame(15, $practice->billable_providers_count);
     }
 
     public function test_only_talkehr_is_offered_as_an_sso_provider(): void
@@ -935,6 +1137,134 @@ class AuthTest extends TestCase
         $this->assertSame('ACCT-2', $practice->subscription_account_id);
     }
 
+    public function test_a_carecloud_login_saves_the_business_entity_details_and_refreshes_them_later(): void
+    {
+        $this->enableCarecloud();
+        $entity = ['practice_billing_address' => ['street' => '1 Main St', 'city' => 'MIAMI', 'state' => 'FL', 'zip' => '33139'], 'billable_providers' => 28, 'doing_business_as' => 'My Breeze Clinic', 'be_id' => 4080, 'parent_id' => 7, 'is_child' => false, 'has_child' => true];
+        Http::fake(['cch.example.test/*' => Http::sequence()
+            ->push(['success' => true, 'message' => 'ok', 'data' => $this->carecloudPayload($entity)])
+            ->push(['success' => true, 'message' => 'ok', 'data' => $this->carecloudPayload(['be_id' => 4081, 'is_child' => true, 'has_child' => false] + $entity)]),
+        ]);
+
+        $this->carecloudLogin();
+
+        $practice = User::where('email', 'talha@practice.com')->first()->practice;
+        $this->assertSame([4080, 7, false, true], [$practice->be_id, $practice->be_parent_id, $practice->be_is_child, $practice->be_has_child]);
+        $this->assertSame('My Breeze Clinic', $practice->dba_name);
+        $this->assertSame(28, $practice->billable_providers_count);
+        // What CCH supplied is recorded so the client sees it read-only.
+        foreach (['name', 'dba_name', 'billable_providers_count'] as $field) {
+            $this->assertTrue($practice->isPartnerLocked($field), "{$field} should be locked");
+        }
+        $this->assertFalse($practice->isPartnerLocked('main_email'));
+        $this->assertSame(['address1' => '1 Main St', 'city' => 'MIAMI', 'state' => 'FL', 'zip' => '33139'], $practice->billing_address);
+
+        auth()->logout();
+        $this->carecloudLogin();
+
+        $practice->refresh();
+        $this->assertSame([4081, 7, true, false], [$practice->be_id, $practice->be_parent_id, $practice->be_is_child, $practice->be_has_child]);
+    }
+
+    public function test_a_talkehr_login_never_sets_business_entity_details_even_if_the_response_has_them(): void
+    {
+        Http::fake([
+            config('services.empower_sso_api.providers.talkehr').'/api/Auth/Login' => Http::response(['success' => true, 'data' => [
+                'external_user_id' => '544109',
+                'email' => 'jane@practice.com',
+                'first_name' => 'Jane',
+                'last_name' => 'Provider',
+                'be_id' => 4080,
+                'parent_id' => 7,
+                'is_child' => true,
+                'has_child' => true,
+                'practice_billing_address' => ['street' => '1 Main St', 'city' => 'MIAMI', 'state' => 'FL', 'zip' => '33139'],
+                'practices' => [['id' => '1011163', 'name' => 'Riverside Family Medicine', 'user_name' => 'JANE']],
+                'selected_practice_id' => '1011163',
+                'practice' => ['id' => '1011163', 'name' => 'Riverside Family Medicine', 'admins' => []],
+            ]]),
+        ]);
+
+        Livewire::test('auth.login-form')
+            ->call('selectSsoProvider', 'talkehr')
+            ->set('ssoUsername', '1163testing')
+            ->set('ssoPassword', 'secret')
+            ->call('loginViaSso')
+            ->assertHasNoErrors();
+
+        $practice = User::where('email', 'jane@practice.com')->first()->practice;
+        $this->assertSame('talkehr', $practice->source_system);
+        $this->assertSame([null, null, null, null], [$practice->be_id, $practice->be_parent_id, $practice->be_is_child, $practice->be_has_child]);
+        $this->assertNull($practice->billing_address);
+    }
+
+    public function test_a_talkehr_login_saves_the_provider_code_and_billing_address_on_the_practice(): void
+    {
+        $identity = [
+            'external_user_id' => '5653756',
+            'email' => 'brian@practice.com',
+            'first_name' => 'BRIAN',
+            'last_name' => 'PARK',
+            'provider_code' => '56512402',
+            'practices' => [['id' => '5110642', 'name' => 'TESTING DEMO PRACTICE', 'user_name' => 'ZEESHAN_5653756']],
+            'selected_practice_id' => '5110642',
+            'practice' => ['id' => '5110642', 'name' => 'TESTING DEMO PRACTICE', 'billing_address' => '8 Clyde Road, SOMERSET, NJ 08873', 'admins' => []],
+        ];
+        Http::fake([
+            config('services.empower_sso_api.providers.talkehr').'/api/Auth/Login' => function () use (&$identity) {
+                return Http::response(['success' => true, 'data' => $identity]);
+            },
+        ]);
+        $signIn = fn () => Livewire::test('auth.login-form')
+            ->call('selectSsoProvider', 'talkehr')
+            ->set('ssoUsername', 'ZEESHAN_5653756')
+            ->set('ssoPassword', 'secret')
+            ->call('loginViaSso')
+            ->assertHasNoErrors();
+
+        $signIn();
+
+        $practice = User::where('email', 'brian@practice.com')->first()->practice;
+        $this->assertSame('56512402', $practice->provider_code);
+        $this->assertTrue($practice->isPartnerLocked('name'));
+        $this->assertFalse($practice->isPartnerLocked('address'), 'talkEHR sent no main address here');
+        $this->assertSame(['address1' => '8 Clyde Road', 'city' => 'SOMERSET', 'state' => 'NJ', 'zip' => '08873'], $practice->billing_address);
+        $this->assertNull($practice->be_id);
+
+        // A later sign-in with a line that isn't an address keeps it whole, without an error.
+        auth()->logout();
+        $identity['practice']['billing_address'] = 'test';
+        $identity['provider_code'] = '777';
+        $signIn();
+
+        $practice->refresh();
+        $this->assertSame('777', $practice->provider_code);
+        $this->assertSame(['address1' => 'test', 'city' => '', 'state' => '', 'zip' => ''], $practice->billing_address);
+    }
+
+    public function test_a_carecloud_login_refreshes_the_practice_name_and_address_and_logs_the_change(): void
+    {
+        $this->enableCarecloud();
+        Http::fake(['cch.example.test/*' => Http::sequence()
+            ->push(['success' => true, 'message' => 'ok', 'data' => $this->carecloudPayload()])
+            ->push(['success' => true, 'message' => 'ok', 'data' => $this->carecloudPayload([
+                'practices' => [['id' => '77b81aa8', 'name' => 'Renamed Clinic']],
+                'practice' => ['name' => 'Renamed Clinic', 'address' => ['street' => '9 New Street', 'city' => 'BOSTON', 'state' => 'MA', 'zip' => '02101']],
+            ])]),
+        ]);
+
+        $this->carecloudLogin();
+        auth()->logout();
+        $this->carecloudLogin();
+
+        $practice = User::where('email', 'talha@practice.com')->first()->practice;
+        $this->assertSame('Renamed Clinic', $practice->name);
+        $this->assertSame('9 New Street, BOSTON, MA, 02101', $practice->address);
+        $this->assertTrue($practice->isPartnerLocked('name'));
+        $this->assertTrue($practice->isPartnerLocked('address'));
+        $this->assertDatabaseHas('activity_logs', ['event_type' => 'practice.partner_synced']);
+    }
+
     public function test_the_carecloud_form_asks_for_an_email_and_rejects_a_non_email(): void
     {
         $this->enableCarecloud();
@@ -1013,7 +1343,7 @@ class AuthTest extends TestCase
         $this->assertSame('786 BOSTON POST ROAD, MADISON, CT, 064433036', $practice->address);
     }
 
-    public function test_a_returning_carecloud_user_keeps_an_already_saved_phone_and_address(): void
+    public function test_a_returning_carecloud_user_keeps_an_already_saved_phone_but_takes_the_partner_address(): void
     {
         $this->enableCarecloud();
         $user = User::factory()->create(['email' => 'talha@practice.com', 'external_id' => '18759d01-226c-4355-89a9-b49b2892d502']);
@@ -1026,8 +1356,11 @@ class AuthTest extends TestCase
         $this->carecloudLogin();
 
         $practice->refresh();
+        // The phone is only filled when blank; the address follows CareCloud (refreshed each sign-in).
         $this->assertSame('2015550100', $practice->phone);
-        $this->assertSame('1 Main St, Newark, NJ, 07102', $practice->address);
+        $this->assertSame('786 BOSTON POST ROAD, MADISON, CT, 064433036', $practice->address);
+        $this->assertTrue($practice->isPartnerLocked('phone'), 'a phone that is filled in is read-only');
+        $this->assertTrue($practice->isPartnerLocked('address'));
     }
 
     /** The response's phone belongs to the selected practice: picking another one must not take it. */

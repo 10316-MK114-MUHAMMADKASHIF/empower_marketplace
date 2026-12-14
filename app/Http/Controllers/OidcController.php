@@ -3,8 +3,12 @@
 namespace App\Http\Controllers;
 
 use App\Models\ActivityLog;
+use App\Models\LmsSignin;
 use App\Models\User;
+use App\Services\LmsBrowserSession;
+use App\Services\LmsOnboarding;
 use App\Services\OidcTokenIssuer;
+use Illuminate\Contracts\View\View;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -24,13 +28,35 @@ class OidcController extends Controller
 
     /** The "Go to LMS" button. Paid clients go to Moodle, which bounces them through authorize()
      *  and back signed in; everyone else is sent to the packages to buy one. */
-    public function launch(Request $request): RedirectResponse
+    public function launch(Request $request): RedirectResponse|View
     {
         if (! $request->user()->hasLmsAccess()) {
+            if ($request->user()->lms_blocked_at !== null) {
+                LmsSignin::record($request->user(), LmsSignin::FROM_MARKETPLACE, false, $request);
+            }
+
             return redirect()->to(route('home').'#pricing')
                 ->with('toast', $request->user()->lmsLockedMessage().'.')
                 ->with('toast_type', 'error');
         }
+
+        // First time in this practice: confirm it and pick a role first (v6 PF-01 step 5).
+        if (! app(LmsOnboarding::class)->isReady($request->user())) {
+            return redirect()->route('lms.setup');
+        }
+
+        // v6 SR-07: this browser is still signed in to the LMS as someone else. End that session
+        // first, or the LMS would carry on as them.
+        $browser = app(LmsBrowserSession::class);
+
+        if ($browser->belongsToSomeoneElse($request, $request->user()) && ($logoutUrl = $browser->logoutUrl($request))) {
+            $browser->forget();
+
+            return view('auth.lms-logout', ['logoutUrl' => $logoutUrl, 'next' => config('oidc.moodle.launch_url'), 'message' => 'Opening the Empower LMS…']);
+        }
+
+        // authorize() logs the sign-in itself; this tells it the person came from the Marketplace button.
+        session(['lms_opened_from' => LmsSignin::FROM_MARKETPLACE]);
 
         return redirect()->away(config('oidc.moodle.launch_url'));
     }
@@ -93,15 +119,35 @@ class OidcController extends Controller
             }
 
             // The login form sends the client back here once they've signed in.
-            session(['oidc_authorize_url' => $request->fullUrl()]);
+            // Timed: a sign-in started from the LMS long ago (and abandoned) must not send a later,
+            // ordinary Marketplace sign-in off to the LMS.
+            session(['oidc_authorize_url' => $request->fullUrl(), 'oidc_authorize_at' => now()->timestamp]);
 
             return redirect()->route('login');
         }
 
         if (! $user->hasLmsAccess()) {
+            // Silent sign-in (prompt=none: someone opened the LMS directly). Without LMS access here
+            // (an Empower admin, an Essential client) the LMS shows its own login form instead.
+            if ($request->query('prompt') === 'none') {
+                return $this->errorRedirect('login_required', $state);
+            }
+
+            if ($user->lms_blocked_at !== null) {
+                LmsSignin::record($user, session('lms_opened_from', LmsSignin::FROM_LMS), false, $request);
+            }
+
             return redirect()->to(route('home').'#pricing')
                 ->with('toast', $request->user()->lmsLockedMessage().'.')
                 ->with('toast_type', 'error');
+        }
+
+        // Signing in from the LMS itself before picking a role: the role screen comes first, then
+        // this sign-in carries on (otherwise the LMS would make an account outside any practice).
+        if (! app(LmsOnboarding::class)->isReady($user)) {
+            session(['lms_setup_return_url' => $request->fullUrl()]);
+
+            return redirect()->route('lms.setup');
         }
 
         $code = Str::random(64);
@@ -115,8 +161,12 @@ class OidcController extends Controller
         ], (int) config('oidc.code_ttl'));
 
         ActivityLog::record('lms.sso_login', 'Signed in to the Empower LMS via Marketplace single sign-on.', user: $user);
+        LmsSignin::record($user, session()->pull('lms_opened_from', LmsSignin::FROM_LMS), true, $request);
 
-        return redirect()->away($this->withQuery($client['redirect_uri'], array_filter(['code' => $code, 'state' => $state])));
+        // session_state: the LMS keeps it as this session's ID, which its logout page needs.
+        $sid = app(LmsBrowserSession::class)->start($user);
+
+        return redirect()->away($this->withQuery($client['redirect_uri'], array_filter(['code' => $code, 'state' => $state, 'session_state' => $sid])));
     }
 
     public function token(Request $request): JsonResponse
@@ -207,6 +257,9 @@ class OidcController extends Controller
      *  out of the LMS, so they're signed out of Marketplace too. */
     public function logout(Request $request): RedirectResponse
     {
+        // The LMS session has just ended there: nothing left to end from here.
+        app(LmsBrowserSession::class)->forget();
+
         Auth::logout();
         $request->session()->invalidate();
         $request->session()->regenerateToken();
@@ -218,7 +271,8 @@ class OidcController extends Controller
             return redirect()->away($target);
         }
 
-        return redirect()->route('home');
+        // Logged out from the LMS: the Marketplace login page, to sign in again.
+        return redirect()->route('login');
     }
 
     private function errorRedirect(string $error, ?string $state): RedirectResponse

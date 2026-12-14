@@ -204,8 +204,11 @@ class AdminPanelTest extends TestCase
             ->assertSee('Document Review')
             ->assertSee('Compliance & Ethics Manual')
             ->assertSee('Not Started')
-            ->assertSee('Not generated yet. Click Generate Documents', false)
-            ->assertSeeHtml('data-generate-documents')
+            ->assertSeeHtml('data-not-generated')
+            ->assertSeeHtml('data-menu-action="approveForGeneration"')
+            ->assertSee('Approve for generation')
+            ->assertDontSee('Generate Missing Documents')
+            ->assertDontSeeHtml('data-generate-documents')
             ->assertDontSee('Documents are being generated');
 
         $this->assertDatabaseHas('generated_documents', [
@@ -215,34 +218,40 @@ class AdminPanelTest extends TestCase
         ]);
     }
 
-    public function test_document_review_offers_the_compliance_hotline_poster_for_every_package(): void
+    public function test_document_review_does_not_offer_the_compliance_hotline_poster(): void
     {
         $admin = User::factory()->create(['role' => UserRole::Admin]);
         $submission = $this->makeSubmission();
 
         $this->withoutVite()->actingAs($admin)->get(route('admin.submissions.show', $submission))
             ->assertOk()
-            ->assertSee('Compliance Hotline Poster')
-            ->assertSee('href="'.asset('compliance%20hotline%20poster_empower.pdf').'"', false)
-            ->assertSee('download="compliance-hotline-poster.pdf"', false);
+            ->assertDontSee('Compliance Hotline Poster');
     }
 
-    public function test_document_review_shows_waiting_message_once_generation_has_started(): void
+    public function test_document_review_shows_waiting_message_once_a_document_is_approved_for_generation(): void
     {
-        $admin = User::factory()->create(['role' => UserRole::Admin]);
+        $admin = User::factory()->create(['role' => UserRole::Admin, 'name' => 'Rita Reviewer']);
         $submission = $this->makeSubmission(IntakeSubmissionStatus::UnderReview);
-        $submission->update(['documents_generation_started_at' => now()]);
         IntakeUpload::factory()->create([
             'intake_submission_id' => $submission->id,
             'upload_type' => IntakeUploadType::ComplianceEthicsQuestionnaire,
         ]);
+        GeneratedDocument::factory()->create([
+            'order_id' => $submission->order_id,
+            'document_type' => DocumentType::ComplianceEthicsManual,
+            'status' => DocumentStatus::Pending,
+            'generation_approved_at' => now(),
+            'generation_approved_by' => $admin->id,
+        ]);
 
         $this->withoutVite()->actingAs($admin)->get(route('admin.submissions.show', $submission))
             ->assertOk()
-            ->assertSee('Documents are being generated')
-            ->assertSee('Waiting on AI generation')
-            ->assertSee('Generate Missing Documents')
-            ->assertDontSee('Not generated yet');
+            // The spinner is on this document's card, not a banner for the whole section.
+            ->assertSeeHtml('data-generating')
+            ->assertDontSee('Documents are being generated')
+            ->assertSee('Generating')
+            ->assertSee('Approved for generation by Rita Reviewer')
+            ->assertDontSeeHtml('data-not-generated');
     }
 
     public function test_document_review_shows_an_empty_state_with_no_expected_documents(): void
@@ -294,6 +303,20 @@ class AdminPanelTest extends TestCase
         $this->withoutVite()->actingAs($admin)->get(route('admin.submissions.show', $submission))->assertOk();
 
         $this->assertDatabaseCount('generated_documents', 1);
+    }
+
+    public function test_submission_detail_shows_the_partner_practice_identifiers(): void
+    {
+        $admin = User::factory()->create(['role' => UserRole::Admin]);
+        $submission = $this->makeSubmission();
+        $submission->order->user->practice->update(['practice_type' => 'Individual', 'npi_number' => '1234567893', 'tax_id' => '223549493']);
+
+        Livewire::actingAs($admin)
+            ->test('admin.submission-detail', ['submission' => $submission->fresh()])
+            ->assertSeeHtml('data-practice-type')
+            ->assertSee('Individual')
+            ->assertSee('1234567893')
+            ->assertSee('223549493');
     }
 
     public function test_submission_detail_shows_no_ai_extraction_banner_without_uploads(): void
@@ -774,13 +797,18 @@ class AdminPanelTest extends TestCase
         $this->assertSame(IntakeSubmissionStatus::UnderReview, $submission->fresh()->status);
         Bus::assertNotDispatched(GenerateComplianceDocument::class);
 
+        // One document at a time: approving the manual generates that manual only.
+        $manual = GeneratedDocument::where('order_id', $order->id)->where('document_type', DocumentType::ComplianceEthicsManual)->sole();
+
         Livewire::actingAs($admin)
             ->test('admin.submission-detail', ['submission' => $submission->fresh()])
-            ->call('generateDocuments');
+            ->call('approveForGeneration', $manual->id);
 
+        Bus::assertDispatchedTimes(GenerateComplianceDocument::class, 1);
         Bus::assertDispatched(GenerateComplianceDocument::class, fn ($job) => $job->order->id === $order->id && $job->documentType === DocumentType::ComplianceEthicsManual);
-        Bus::assertDispatched(GenerateComplianceDocument::class, fn ($job) => $job->order->id === $order->id && $job->documentType === DocumentType::HipaaPrivacyPolicy);
-        Bus::assertDispatched(GenerateComplianceDocument::class, fn ($job) => $job->order->id === $order->id && $job->documentType === DocumentType::HipaaSecurityManual);
+        $this->assertNotNull($manual->fresh()->generation_approved_at);
+        $this->assertSame($admin->id, $manual->fresh()->generation_approved_by);
+        $this->assertDatabaseHas('activity_logs', ['event_type' => 'document.generation_approved', 'order_id' => $order->id]);
     }
 
     public function test_starting_review_never_dispatches_the_manual_upload_only_exclusions_screening_report(): void
@@ -829,9 +857,13 @@ class AdminPanelTest extends TestCase
             'document_category' => 'encounter_list',
         ]);
 
-        Livewire::actingAs($admin)
-            ->test('admin.submission-detail', ['submission' => $submission])
-            ->call('generateDocuments');
+        $component = Livewire::actingAs($admin)->test('admin.submission-detail', ['submission' => $submission]);
+        $docs = GeneratedDocument::where('order_id', $order->id)->get()->keyBy(fn ($d) => $d->document_type->value);
+
+        $component->call('approveForGeneration', $docs['hipaa_security_manual']->id);
+        // Manual-upload reports can't be approved for generation, even by calling the action directly.
+        $component->call('approveForGeneration', $docs['security_risk_assessment']->id)->assertDispatched('toast', type: 'error');
+        $component->call('approveForGeneration', $docs['coding_mini_audit_report']->id)->assertDispatched('toast', type: 'error');
 
         Bus::assertDispatched(GenerateComplianceDocument::class, fn ($job) => $job->order->id === $order->id && $job->documentType === DocumentType::HipaaSecurityManual);
         Bus::assertNotDispatched(GenerateComplianceDocument::class, fn ($job) => $job->documentType === DocumentType::SecurityRiskAssessment);
@@ -1025,6 +1057,30 @@ class AdminPanelTest extends TestCase
         $this->assertNull($submission->certified_signature);
         $this->assertNull($submission->certified_at);
         $this->assertDatabaseHas('activity_logs', ['event_type' => 'submission.sent_back_for_resubmission']);
+    }
+
+    /** QA: the client got no email when an admin sent their intake back for resubmission. */
+    public function test_sending_a_submission_back_emails_and_notifies_the_client(): void
+    {
+        Mail::fake();
+        $admin = User::factory()->create(['role' => UserRole::Admin]);
+        $submission = $this->makeSubmission();
+        $submission->update(['status' => IntakeSubmissionStatus::Submitted, 'submitted_at' => now()]);
+        $client = $submission->order->user;
+
+        Livewire::actingAs($admin)
+            ->test('admin.submission-detail', ['submission' => $submission])
+            ->call('sendBackForResubmission');
+
+        Mail::assertSent(ClientSubmissionStatusMail::class, function ($mail) use ($client) {
+            $html = $mail->render();
+
+            return $mail->hasTo($client->email)
+                && $mail->envelope()->subject === 'Please Resubmit Your Intake'
+                && str_contains($html, 'sent your intake')
+                && str_contains($html, 'still saved');
+        });
+        $this->assertSame('Please resubmit your intake', $client->fresh()->notifications()->latest()->first()?->data['title'] ?? null);
     }
 
     /** generated_documents.intake_upload_id is nullOnDelete, not cascade — without explicit
@@ -1252,34 +1308,19 @@ class AdminPanelTest extends TestCase
         Mail::assertNotSent(ClientDocumentsApprovedMail::class);
     }
 
-    public function test_custom_upload_slot_only_shows_for_a_questionnaire_the_client_actually_uploaded(): void
+    public function test_every_ai_document_offers_a_custom_file_upload_even_without_its_questionnaire(): void
     {
         $admin = User::factory()->create(['role' => UserRole::Admin]);
-        $submission = $this->makeSubmission(IntakeSubmissionStatus::Approved);
-        IntakeUpload::factory()->create([
-            'intake_submission_id' => $submission->id,
-            'upload_type' => IntakeUploadType::ComplianceEthicsQuestionnaire,
-        ]);
-
-        $uploadedDoc = GeneratedDocument::factory()->completed()->create([
+        $submission = $this->makeSubmission(IntakeSubmissionStatus::UnderReview);
+        $document = GeneratedDocument::factory()->create([
             'order_id' => $submission->order_id,
             'document_type' => DocumentType::ComplianceEthicsManual,
-        ]);
-        $notUploadedDoc = GeneratedDocument::factory()->completed()->create([
-            'order_id' => $submission->order_id,
-            'document_type' => DocumentType::HipaaBusinessAssociateManual,
-        ]);
-        $noQuestionnaireLinkDoc = GeneratedDocument::factory()->completed()->create([
-            'order_id' => $submission->order_id,
-            'document_type' => DocumentType::EmployeeHandbookBasic,
+            'status' => DocumentStatus::Pending->value,
         ]);
 
-        $component = Livewire::actingAs($admin)->test('admin.submission-detail', ['submission' => $submission]);
-        $documents = $component->instance()->documentsForReview();
-
-        $this->assertTrue($documents->firstWhere('id', $uploadedDoc->id)->showsCustomUploadSlot);
-        $this->assertFalse($documents->firstWhere('id', $notUploadedDoc->id)->showsCustomUploadSlot);
-        $this->assertTrue($documents->firstWhere('id', $noQuestionnaireLinkDoc->id)->showsCustomUploadSlot);
+        Livewire::actingAs($admin)
+            ->test('admin.submission-detail', ['submission' => $submission])
+            ->assertSeeHtml('wire:model="customDocumentFiles.'.$document->id.'"');
     }
 
     public function test_uploaded_forms_list_shows_the_extraction_error_message_when_failed(): void

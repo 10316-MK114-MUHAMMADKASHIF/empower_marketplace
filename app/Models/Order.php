@@ -22,9 +22,9 @@ use Illuminate\Support\Facades\Storage;
     'payment_reference', 'billing_address', 'amount_paid', 'paid_at', 'completed_at',
     'cancelled_at', 'notes', 'terms_accepted_at', 'terms_accepted_ip',
     'discount_code_id', 'discount_code', 'discount_percentage', 'original_price', 'discount_amount',
-    'trial_ends_at', 'trial_confirmed_at', 'trial_reminder_sent_at', 'clover_card_token',
+    'trial_ends_at', 'trial_confirmed_at', 'trial_reminder_sent_at', 'clover_card_token', 'clover_customer_id',
     'card_expiry_month', 'card_expiry_year', 'card_last_four', 'card_brand', 'card_holder_name', 'mtbc_reference_number',
-    'scheduled_billing_cycle', 'cancels_at',
+    'scheduled_billing_cycle', 'scheduled_package_id', 'cancels_at',
     'next_bill_date', 'renewal_attempts', 'last_renewal_attempt_at', 'last_renewal_error',
     'finance_processed_at',
 ])]
@@ -38,6 +38,13 @@ class Order extends Model
      * renewal, a new paid order) re-checks the client's Empower LMS account. Only clients who
      * already have a Moodle account are checked; this never creates one.
      */
+    /** A card is on file for renewals: saved at Clover (CloverPayAPI) or, for older subscriptions,
+     *  with the Empower Payment API. */
+    public function hasSavedCard(): bool
+    {
+        return filled($this->clover_customer_id) || filled($this->clover_card_token);
+    }
+
     protected static function booted(): void
     {
         static::saved(function (Order $order) {
@@ -47,7 +54,9 @@ class Order extends Model
 
             $user = $order->user;
 
-            if ($user?->moodle_user_id !== null) {
+            // Their own account, and the practices their orders pay for (v6 BR-10: a subscription
+            // ending suspends the practice, a renewal brings it back).
+            if ($user?->touchesLms()) {
                 SyncLmsAccess::dispatch($user)->afterCommit();
             }
         });
@@ -105,6 +114,12 @@ class Order extends Model
     public function package(): BelongsTo
     {
         return $this->belongsTo(Package::class);
+    }
+
+    /** The package an admin scheduled for the next billed date, if any. */
+    public function scheduledPackage(): BelongsTo
+    {
+        return $this->belongsTo(Package::class, 'scheduled_package_id');
     }
 
     public function discountCode(): BelongsTo

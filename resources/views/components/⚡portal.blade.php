@@ -14,11 +14,10 @@ use App\Http\Controllers\CareCloudMsaController;
 use App\Enums\PaymentStatus;
 use App\Enums\UserRole;
 use App\Exceptions\EmpowerPaymentApiException;
-use App\Jobs\GenerateComplianceDocument;
 use App\Jobs\ProcessIntakeUpload;
-use App\Jobs\ProvisionLmsAccount;
 use App\Mail\AdminIntakeSubmittedMail;
 use App\Mail\AdminPaymentReceivedMail;
+use App\Mail\ClientLmsAccessMail;
 use App\Mail\ClientPaymentReceiptMail;
 use App\Mail\ClientTrialStartedMail;
 use App\Mail\PreLaunchSignupMail;
@@ -38,14 +37,18 @@ use App\Models\PaymentLog;
 use App\Models\Practice;
 use App\Models\Setting;
 use App\Models\User;
+use App\Notifications\ClientNotification;
 use App\Notifications\IntakeSubmittedNotification;
 use App\Notifications\PaymentReceivedNotification;
 use App\Notifications\ReviewerQuestionReplyNotification;
+use App\Services\ChargeResult;
 use App\Services\CloverChargeService;
+use App\Services\CloverPayApiClient;
 use App\Services\EmpowerPaymentApiClient;
 use App\Services\FinanceOrderForms;
 use App\Services\IntakeReviewStarter;
 use App\Services\TrialBillingService;
+use App\Support\UsStates;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
@@ -63,7 +66,9 @@ use Livewire\WithFileUploads;
 
 new class extends Component
 {
-    use WithFileUploads;
+    use WithFileUploads {
+        _uploadErrored as private livewireUploadErrored;
+    }
 
     public int $step = 1;
 
@@ -174,6 +179,10 @@ new class extends Component
 
     public bool $editingProfile = false;
 
+    // Partner-billed Step 1: lets a client who already linked their plan go back to the "Confirm your
+    // Empower plan" screen (read-only) and forward again to "Your subscription is connected".
+    public bool $reviewingPartnerPlan = false;
+
     // Step 5 Dashboard — lets the client send one more document for AI review after their
     // submission is already approved, without reopening the intake wizard or touching anything
     // they already answered.
@@ -249,14 +258,36 @@ new class extends Component
         return max(0, $price - $this->discountAmount);
     }
 
+    /** The provider count the partner (CareCloud / talkEHR) sent cannot be changed here. */
+    private function providersLockedByPartner(): bool
+    {
+        $practice = auth()->user()?->practice;
+
+        if (! $practice?->isPartnerLocked('billable_providers_count')) {
+            return false;
+        }
+
+        $this->billableProviders = (int) $practice->billable_providers_count;
+
+        return true;
+    }
+
     public function incrementProviders(): void
     {
+        if ($this->providersLockedByPartner()) {
+            return;
+        }
+
         $this->billableProviders = min(9999, $this->billableProviders + 1);
         $this->rememberCheckoutChoice();
     }
 
     public function decrementProviders(): void
     {
+        if ($this->providersLockedByPartner()) {
+            return;
+        }
+
         $this->billableProviders = max(0, $this->billableProviders - 1);
         $this->rememberCheckoutChoice();
     }
@@ -432,6 +463,8 @@ new class extends Component
         if (! $submission || $submission->status !== IntakeSubmissionStatus::Draft) {
             return;
         }
+
+        $this->resetErrorBag('step3DocumentFile');
 
         $this->validate([
             'step3DocumentFile' => 'required|file|mimes:pdf,jpg,jpeg,png,docx|max:20480',
@@ -1103,6 +1136,13 @@ new class extends Component
             $this->billingCycle = $cycle->value;
         }
 
+        // A colleague joining an already set-up practice never picks a package: send them to My Account.
+        if ($user?->isPracticeMember()) {
+            $this->redirect(route('account'), navigate: true);
+
+            return;
+        }
+
         if (! $user) {
             $this->step = 1;
             $slug = request()->query('package') ?? session()->pull('intended_package');
@@ -1175,10 +1215,11 @@ new class extends Component
             ? $user->orders()->where('checkout_batch_id', $latestOrder->checkout_batch_id)->pluck('id')->all()
             : [$latestOrder->id];
 
-        // Step 3's certification fields default to the logged-in account holder, or restore
-        // whatever was typed on a prior certification (e.g. before a rejection).
+        // Step 3's certification fields default to the logged-in account holder (and the provider
+        // title their talkEHR / CareCloud sign-in sent, if any), or restore whatever was typed on a
+        // prior certification (e.g. before a rejection).
         $this->certifiedByName = $this->primarySubmission?->certified_by_name ?: $user->name;
-        $this->certifiedByTitle = $this->primarySubmission?->certified_by_title ?: 'Account Holder';
+        $this->certifiedByTitle = $this->primarySubmission?->certified_by_title ?: ($user->title ?: 'Account Holder');
 
         $this->dashboardOrderId = $user->orders()->whereIn('payment_status', Order::PAID_STATUSES)->latest()->value('id');
         $this->selectedPackageId = $latestOrder->package_id;
@@ -1276,7 +1317,7 @@ new class extends Component
         // updatedCertifiedByName()/updatedCertifiedByTitle() survives a trip back into the wizard
         // and forward again.
         $this->certifiedByName = $this->primarySubmission?->certified_by_name ?: auth()->user()->name;
-        $this->certifiedByTitle = $this->primarySubmission?->certified_by_title ?: 'Account Holder';
+        $this->certifiedByTitle = $this->primarySubmission?->certified_by_title ?: (auth()->user()->title ?: 'Account Holder');
     }
 
     /** Autosaves as the client types, so the value survives a trip back into the wizard and
@@ -1408,33 +1449,6 @@ new class extends Component
         unset($this->currentOrder, $this->generatedDocuments, $this->expectedDocuments);
     }
 
-    public function regenerateDocument(int $documentId): void
-    {
-        abort_unless(auth()->check(), 403);
-
-        $document = GeneratedDocument::with(['oshaLocation', 'order', 'intakeUpload'])->findOrFail($documentId);
-
-        abort_unless($document->order_id === $this->dashboardOrderId, 403);
-
-        if ($document->order->blockedFromAiGeneration()) {
-            $this->addError('payment', 'Your trial has ended. Please subscribe to continue using AI document generation.');
-
-            return;
-        }
-
-        GenerateComplianceDocument::dispatch($document->order, $document->document_type, $document->oshaLocation, $document->intakeUpload);
-
-        ActivityLog::record(
-            'document.regenerate_requested',
-            "Regeneration requested for {$document->document_type->label()}.",
-            user: auth()->user(),
-            order: $document->order,
-            subject: $document,
-        );
-
-        unset($this->generatedDocuments, $this->expectedDocuments);
-    }
-
     /**
      * Lets the client send one more document for AI review from the Dashboard once their
      * submission is already approved — their practice basics/team/answers don't need to change,
@@ -1467,6 +1481,8 @@ new class extends Component
 
             return;
         }
+
+        $this->resetErrorBag('additionalDocumentFile');
 
         $this->validate([
             'additionalDocumentFile' => 'required|file|mimes:pdf,jpg,jpeg,png,docx|max:20480',
@@ -1532,8 +1548,9 @@ new class extends Component
             return;
         }
 
-        if ($discountCode->starts_at?->isFuture()) {
-            $this->addError('discountCodeInput', 'This discount code is not yet active.');
+        if ($discountCode->hasNotStarted()) {
+            $this->addError('discountCodeInput', 'This discount code is not active yet. It can be used from '
+                .$discountCode->starts_at->copy()->startOfDay()->format('M j, Y g:i A T').'.');
 
             return;
         }
@@ -1561,16 +1578,16 @@ new class extends Component
         $rules = [
             'selectedPackageId' => 'required|exists:packages,id',
             'billableProviders' => 'required|integer|min:1|max:9999',
-            'billingAddress1' => 'required|string|max:255',
-            'billingCity' => 'required|string|max:100',
-            'billingState' => 'required|string|max:50',
-            'billingZip' => 'required|string|max:20',
+            'billingAddress1' => ['required', 'string', 'max:255', 'regex:/[\p{L}\p{N}]/u'],
+            'billingCity' => ['required', 'string', 'max:100', "regex:/^[\p{L}\s.'-]+$/u", 'regex:/\p{L}/u'],
+            'billingState' => ['required', 'string', 'max:50', fn ($attribute, $value, $fail) => UsStates::code($value) === null ? $fail('Choose a US state.') : null],
+            'billingZip' => ['required', 'string', 'regex:/^\d{5}(-\d{4})?$/'],
         ];
 
         if (auth()->guest()) {
             $rules = array_merge($rules, [
-                'accountName' => 'required|string|max:100|regex:/^[\p{L}\s.\'-]+$/u',
-                'accountEmail' => 'required|email:rfc,filter|max:150|unique:users,email',
+                'accountName' => ['required', 'string', 'min:2', 'max:100', "regex:/^[\p{L}\s.'-]+$/u"],
+                'accountEmail' => ['required', 'email:rfc,filter', 'regex:/^\S+$/', 'max:150', 'unique:users,email'],
             ]);
         }
 
@@ -1635,9 +1652,101 @@ new class extends Component
         ];
     }
 
+    /** CloverPayAPI checkout (clover-payments-plan.md): card fields are Clover's, we only get a token. */
+    #[Computed]
+    public function usesCloverCardFields(): bool
+    {
+        return CloverPayApiClient::enabled();
+    }
+
+    /**
+     * Rules for what Clover's card fields hand us: a one-time token plus display details of the
+     * card (never the number or CVV). Clover has already checked the card itself; this only
+     * keeps the token and the details we store sane, and refuses an expired card.
+     */
+    private function cloverCardRules(): array
+    {
+        return [
+            'cardName' => 'required|string|max:255|regex:/^[\p{L}\s.\'-]+$/u',
+            'cloverCard' => 'required|array',
+            'cloverCard.token' => ['required', 'string', 'max:200', 'regex:/^clv_[A-Za-z0-9_\-:]+$/'],
+            'cloverCard.last4' => 'nullable|digits:4',
+            'cloverCard.first6' => 'nullable|digits:6',
+            'cloverCard.brand' => 'nullable|string|max:30',
+            'cloverCard.expMonth' => 'required|integer|between:1,12',
+            'cloverCard.expYear' => [
+                'required', 'integer', 'between:2000,2099',
+                function (string $attribute, $value, $fail) {
+                    $month = (int) ($this->pendingCloverCard['expMonth'] ?? 0);
+                    $year = (int) $value;
+
+                    if ($year < (int) date('Y') || ($year === (int) date('Y') && $month < (int) date('n'))) {
+                        $fail('The card has expired.');
+                    }
+                },
+            ],
+        ];
+    }
+
+    /** What Clover's fields reported, normalised: ['token', 'brand', 'last4', 'first6', 'expMonth', 'expYear']. */
+    private ?array $pendingCloverCard = null;
+
+    /** @return array<string, mixed> */
+    private function normaliseCloverCard(?array $card): array
+    {
+        $card ??= [];
+        $year = (int) ($card['expYear'] ?? $card['exp_year'] ?? 0);
+
+        return [
+            'token' => (string) ($card['token'] ?? ''),
+            'brand' => isset($card['brand']) ? (string) $card['brand'] : null,
+            'last4' => isset($card['last4']) ? (string) $card['last4'] : null,
+            'first6' => isset($card['first6']) ? (string) $card['first6'] : null,
+            'expMonth' => (int) ($card['expMonth'] ?? $card['exp_month'] ?? 0),
+            // Clover may report a 2-digit year.
+            'expYear' => $year > 0 && $year < 100 ? 2000 + $year : $year,
+        ];
+    }
+
+    /** The order fields for a card saved at Clover. @return array<string, mixed> */
+    private function cloverSavedCardFields(string $customerId, array $card, string $cardName): array
+    {
+        return [
+            'clover_customer_id' => $customerId,
+            'clover_card_token' => null,
+            'mtbc_reference_number' => null,
+            'card_expiry_month' => $card['expMonth'],
+            'card_expiry_year' => $card['expYear'],
+            'card_last_four' => $card['last4'],
+            'card_brand' => CardBrand::fromClover($card['brand'], $card['first6']),
+            'card_holder_name' => trim($cardName),
+        ];
+    }
+
     /**
      * @return array<string, string>
      */
+    /**
+     * Livewire reports a file that is too big for its temporary upload as "The step3DocumentFile
+     * field must not be greater than 20480 kilobytes". Say it the way the rest of the page does.
+     */
+    public function _uploadErrored($name, $errorsInJson, $isMultiple)
+    {
+        $labels = [
+            'step3DocumentFile' => 'That file is too large. Files can be up to 20 MB.',
+            'additionalDocumentFile' => 'That file is too large. Files can be up to 20 MB.',
+            'logoFile' => 'The logo is too large. Use an image under 2 MB.',
+        ];
+
+        if (is_string($name) && isset($labels[$name])) {
+            $this->dispatch('upload:errored', name: $name)->self();
+
+            throw \Illuminate\Validation\ValidationException::withMessages([$name => $labels[$name]]);
+        }
+
+        return $this->livewireUploadErrored($name, $errorsInJson, $isMultiple);
+    }
+
     public function messages(): array
     {
         return [
@@ -1645,7 +1754,35 @@ new class extends Component
             // The markup turns this one into "Log in" / "reset your password" links (spec §5).
             'accountEmail.unique' => self::EMAIL_TAKEN,
             'cardName.regex' => 'Please enter a valid name using letters only.',
+            'cardName.required' => 'Enter the name on the card.',
+            'accountName.required' => 'Enter your name.',
+            'accountName.min' => 'Your name must be at least 2 characters.',
+            'accountName.max' => 'Your name can be up to 100 characters.',
+            'accountEmail.required' => 'Enter your email address.',
+            'accountEmail.email' => 'Enter a valid email address with a domain extension, like name@example.com.',
+            'accountEmail.regex' => 'An email address cannot contain spaces.',
+            'accountEmail.max' => 'Your email address can be up to 150 characters.',
+            'billableProviders.required' => 'Enter how many billable providers you have.',
+            'billableProviders.integer' => 'Enter a whole number of providers.',
+            'billableProviders.min' => 'Enter at least 1 provider.',
+            'billableProviders.max' => 'Enter 9,999 providers or fewer.',
+            'billingAddress1.required' => 'Enter your billing address.',
+            'billingAddress1.regex' => 'Enter a real street address.',
+            'billingCity.required' => 'Enter your city.',
+            'billingState.required' => 'Choose your state.',
+            'billingZip.required' => 'Enter your ZIP code.',
+            'billingCity.regex' => 'Enter a valid city name, using letters, spaces, periods, apostrophes and hyphens only.',
+            'billingZip.regex' => 'Enter a 5-digit ZIP code, like 08873 (or ZIP+4, like 08873-1234).',
+            'certifyChecked.accepted' => 'Please tick the box to confirm your certification before submitting.',
             'termsAccepted.accepted' => 'Please agree to the Terms & Conditions before completing payment.',
+            'step3DocumentFile.max' => 'That file is too large. Files can be up to 20 MB.',
+            'step3DocumentFile.mimes' => 'Upload a PDF, Word (.docx), JPG or PNG file.',
+            'step3DocumentFile.uploaded' => 'That file could not be uploaded. Please try again.',
+            'additionalDocumentFile.max' => 'That file is too large. Files can be up to 20 MB.',
+            'additionalDocumentFile.mimes' => 'Upload a PDF, Word (.docx), JPG or PNG file.',
+            'additionalDocumentFile.uploaded' => 'That file could not be uploaded. Please try again.',
+            'logoFile.max' => 'The logo is too large. Use an image under 2 MB.',
+            'logoFile.mimes' => 'The logo must be a PNG or JPG image.',
         ];
     }
 
@@ -1673,8 +1810,27 @@ new class extends Component
         }
     }
 
+    /** Leading/trailing spaces are removed from what the visitor typed (when they pay), and a state
+     *  autofilled as "New Jersey" is kept as "NJ". */
+    private function tidyCheckoutText(?string $property = null): void
+    {
+        // While the visitor is still typing only the state is touched; trimming a name or
+        // address mid-keystroke would swallow the space they are about to type after a word.
+        if ($property === null) {
+            foreach (['accountName', 'accountEmail', 'billingAddress1', 'billingCity', 'billingState', 'billingZip'] as $field) {
+                $this->{$field} = trim((string) $this->{$field});
+            }
+        }
+
+        if ($property === null || $property === 'billingState') {
+            $this->billingState = UsStates::code($this->billingState) ?? $this->billingState;
+        }
+    }
+
     public function updated(string $property): void
     {
+        $this->tidyCheckoutText($property);
+
         $paymentFields = ['selectedPackageId', 'accountName', 'accountEmail', 'billableProviders', 'billingAddress1', 'billingCity', 'billingState', 'billingZip'];
         $profileFields = ['practiceName', 'practiceAddress', 'specialty', 'logoFile'];
 
@@ -1721,10 +1877,40 @@ new class extends Component
      * the same fields immediately before actually charging the card, rather than trusting that
      * nothing changed between the two calls).
      */
-    private function validateBillingAndCardFields(string $cardName, string $cardNumber, string $cardExpiry, string $cardCvc): void
+    private function validateBillingAndCardFields(string $cardName, string $cardNumber, string $cardExpiry, string $cardCvc, ?array $cloverCard = null): void
     {
+        $this->tidyCheckoutText();
+        $cardName = trim($cardName);
         $this->resetErrorBag();
         $this->cardErrors = [];
+
+        // CloverPayAPI: Clover's own fields checked the card; we check the token it gave us.
+        if ($this->usesCloverCardFields) {
+            $this->pendingCloverCard = $this->normaliseCloverCard($cloverCard);
+
+            try {
+                Validator::make(
+                    [...$this->only(array_keys($this->paymentRules())), 'cardName' => $cardName, 'cloverCard' => $this->pendingCloverCard],
+                    [...$this->paymentRules(), ...$this->cloverCardRules()],
+                    [...$this->messages(), 'cloverCard.token.required' => 'Please enter your card details.', 'cloverCard.required' => 'Please enter your card details.'],
+                )->validate();
+            } catch (ValidationException $e) {
+                // Card problems are shown under the Clover fields, as "cardNumber" errors were before.
+                $messages = collect($e->validator->errors()->messages());
+                $isCard = fn ($m, string $key) => str_starts_with($key, 'cloverCard');
+                $shown = $messages->reject($isCard)->all();
+
+                if ($cardMessages = $messages->filter($isCard)->flatten()->unique()->values()->all()) {
+                    $shown['cardNumber'] = $cardMessages;
+                }
+
+                $this->cardErrors = Arr::only($shown, ['cardName', 'cardNumber']);
+
+                throw ValidationException::withMessages($shown);
+            }
+
+            return;
+        }
 
         try {
             Validator::make(
@@ -1753,7 +1939,7 @@ new class extends Component
      * bag populated instead — see SupportValidation::exception()), so a client-side .then()/
      * .catch() can't tell success from failure. A returned boolean can.
      */
-    public function validatePayment(string $cardName = '', string $cardNumber = '', string $cardExpiry = '', string $cardCvc = ''): bool
+    public function validatePayment(string $cardName = '', string $cardNumber = '', string $cardExpiry = '', string $cardCvc = '', ?array $cloverCard = null): bool
     {
         if ($this->refuseCardPaymentForPartner()) {
             return false;
@@ -1772,7 +1958,7 @@ new class extends Component
         }
 
         try {
-            $this->validateBillingAndCardFields($cardName, preg_replace('/\D/', '', $cardNumber ?? ''), $cardExpiry, $cardCvc);
+            $this->validateBillingAndCardFields($cardName, preg_replace('/\D/', '', $cardNumber ?? ''), $cardExpiry, $cardCvc, $cloverCard);
         } catch (ValidationException $e) {
             // Replicate what Livewire's own exception handling would have done had this been
             // allowed to propagate, so @error() blocks still render normally.
@@ -1803,54 +1989,60 @@ new class extends Component
         return $cycle;
     }
 
-    /** Gap 1 (lms-enrollment-plan.md): creates the client's LMS account and enrols the courses as
-     *  soon as an order with an LMS package is placed: card payment, free trial or CCH/talkEHR
-     *  order form (Casey, 2026-11-23). The state course comes from the practice address, else the
-     *  billing state. Also re-run at intake submission; repeating it never duplicates anything.
-     *  $perOrder: run once per order ID (order placement). The intake re-run passes false so it
-     *  always runs and can add the practice's state course.
+    /** LMS practice onboarding (decision 2026-12-03): the LMS account is no longer made when an
+     *  order is placed. The client sets it up on their first "Go to LMS" by picking a role, so an
+     *  order with an LMS package only tells them it's on. A new sign-up hears it in their welcome
+     *  email; an existing client gets "Your training access is ready" (or "now on" after an
+     *  Essential-only plan), once, when the order gives them the LMS for the first time.
      *  @param  iterable<int, Order>  $orders */
-    private function provisionLms(iterable $orders, bool $perOrder = true, ?string $welcomePassword = null): void
+    private function announceLms(iterable $orders, bool $newAccount = false): void
     {
         $orders = collect($orders);
+        $lmsOrders = $orders->filter(fn (Order $order) => $order->package?->includesLmsAccess());
 
-        if (! $orders->contains(fn (Order $order) => $order->package?->includesLmsAccess())) {
+        if ($newAccount || $lmsOrders->isEmpty()) {
             return;
         }
 
         $user = auth()->user();
-        $address = $user->practice?->address
-            ?: $orders->map(fn (Order $order) => $order->billing_address['state'] ?? null)->filter()->first();
+        $hadLmsBefore = $user->orders()
+            ->whereNotIn('id', $orders->pluck('id'))
+            ->whereIn('payment_status', Order::PAID_STATUSES)
+            ->where('status', '!=', OrderStatus::Cancelled)
+            ->whereNull('cancelled_at')
+            ->with('package')
+            ->get()
+            ->contains(fn (Order $order) => $order->package?->includesLmsAccess());
 
-        $orderIds = $perOrder
-            ? $orders->filter(fn (Order $order) => $order->package?->includesLmsAccess())->pluck('id')->values()->all()
-            : [];
-
-        ProvisionLmsAccount::dispatch($user, $address, $orderIds, $welcomePassword);
-    }
-
-    /** A new sign-up's welcome email (gap 2, spec §4). Without an LMS package it's sent now. With
-     *  one it waits for the LMS account, so the client gets one email with the "Go to LMS" part:
-     *  returns the password for provisionLms() to hand to the provisioning job.
-     *  @param  \Illuminate\Support\Collection<int, Package>  $packages */
-    private function sendWelcomeUnlessLms(User $user, string $password, \Illuminate\Support\Collection $packages): ?string
-    {
-        if ($packages->contains(fn (Package $package) => $package->includesLmsAccess())) {
-            return $password;
+        if ($hadLmsBefore || $user->lmsMemberships()->exists()) {
+            return;
         }
 
         try {
-            Mail::to($user->email)->queue(new WelcomeCredentialsMail($user, $password));
+            Mail::to($user->email)->queue(new ClientLmsAccessMail($user, $user->hasLiveNonLmsPackage()));
         } catch (\Throwable $e) {
             report($e);
         }
+    }
 
-        return null;
+    /** A new sign-up's welcome email, sent now. With an LMS package it also says how to start
+     *  training ("Go to LMS", pick a role).
+     *  @param  \Illuminate\Support\Collection<int, Package>  $packages */
+    private function sendWelcome(User $user, string $password, \Illuminate\Support\Collection $packages): void
+    {
+        try {
+            Mail::to($user->email)->queue(new WelcomeCredentialsMail($user, $password, $packages->contains(fn (Package $package) => $package->includesLmsAccess())));
+        } catch (\Throwable $e) {
+            report($e);
+        }
     }
 
     public function continuePartnerCheckout(): void
     {
         abort_unless($this->isSsoClient(), 403);
+
+        // A provider count the partner sent is used as sent, whatever this request carries.
+        $this->providersLockedByPartner();
 
         $this->validate([
             'selectedPackageId' => 'required|exists:packages,id',
@@ -1886,6 +2078,7 @@ new class extends Component
                 : [$existingOrder->id];
             $this->dashboardOrderId = $existingOrder->id;
             unset($this->batchOrders, $this->completedMilestone, $this->selectedPackage, $this->userOrders);
+            $this->dispatch('lms-access-changed');
 
             return;
         }
@@ -1904,6 +2097,9 @@ new class extends Component
             'checkout_batch_id' => (string) Str::ulid(),
             'status' => OrderStatus::Paid,
             'payment_status' => PaymentStatus::ExternallyBilled,
+            // No card form for partner-billed clients: the order form shows the billing address the
+            // partner sent at sign-in (CareCloud's practice_billing_address).
+            'billing_address' => $practice->billing_address ?: null,
             'billing_cycle' => $cycle,
             'amount_paid' => 0,
             'original_price' => $price,
@@ -1921,16 +2117,17 @@ new class extends Component
         app(FinanceOrderForms::class)->sendNewOrder($order);
 
         // The order form counts as confirmed, the same as a card payment (Casey, 2026-11-23).
-        $this->provisionLms([$order->setRelation('package', $package)]);
+        $this->announceLms([$order->setRelation('package', $package)]);
 
         $this->orderIds = [$order->id];
         $this->dashboardOrderId = $order->id;
         unset($this->batchOrders, $this->completedMilestone, $this->selectedPackage, $this->userOrders);
 
         $this->dispatch('toast', message: 'Your subscription is linked. You can continue to practice intake.', type: 'success');
+        $this->dispatch('lms-access-changed');
     }
 
-    public function pay(string $cardName = '', string $cardNumber = '', string $cardExpiry = '', string $cardCvc = '', bool $termsAccepted = false): void
+    public function pay(string $cardName = '', string $cardNumber = '', string $cardExpiry = '', string $cardCvc = '', bool $termsAccepted = false, ?array $cloverCard = null): void
     {
         if ($this->refuseCardPaymentForPartner()) {
             return;
@@ -1942,7 +2139,7 @@ new class extends Component
 
         $cardNumber = preg_replace('/\D/', '', $cardNumber ?? '');
 
-        $this->validateBillingAndCardFields($cardName, $cardNumber, $cardExpiry, $cardCvc);
+        $this->validateBillingAndCardFields($cardName, $cardNumber, $cardExpiry, $cardCvc, $cloverCard);
 
         // Checked separately from the fields above: the popup that sets this can only ever be
         // reached after validateBillingAndCardFields() already passed once, so a failure here
@@ -1994,8 +2191,6 @@ new class extends Component
         $discountAmount = $discountCode ? round($originalAmount * $discountCode->percentage / 100, 2) : 0.0;
         $chargeAmount = max(0, $originalAmount - $discountAmount);
 
-        [$expMonth, $expYear] = explode('/', $cardExpiry);
-
         $billingAddress = [
             'name' => $cardName,
             'address1' => $this->billingAddress1,
@@ -2003,16 +2198,38 @@ new class extends Component
             'state' => $this->billingState,
             'zip' => $this->billingZip,
         ];
+        $productName = $packages->pluck('name')->implode(', ');
 
-        $chargeResult = app(CloverChargeService::class)->charge([
-            ...$billingAddress,
-            'product_Name' => $packages->pluck('name')->implode(', '),
-            'amount' => $chargeAmount,
-            'cardNumber' => $cardNumber,
-            'expMonth' => (int) $expMonth,
-            'expYear' => (int) ('20'.$expYear),
-            'cvv' => $cardCvc,
-        ]);
+        // The card fields to save on the order for renewals (set once a card is saved).
+        $savedCardFields = [];
+
+        if ($this->usesCloverCardFields) {
+            // A Clover token works once, so the card is saved at Clover first (for renewals), then
+            // that saved card is charged. Nothing about the card itself ever reaches this server.
+            $card = $this->pendingCloverCard;
+            $saved = app(CloverPayApiClient::class)->saveCard($cardName, auth()->user()?->email ?? $this->accountEmail, $card['token']);
+
+            if (! $saved->success) {
+                $chargeResult = new ChargeResult(success: false, declineMessage: $saved->declineMessage);
+            } else {
+                $savedCardFields = $this->cloverSavedCardFields($saved->customerId, $card, $cardName);
+                $chargeResult = $chargeAmount > 0
+                    ? app(CloverPayApiClient::class)->chargeSavedCard($billingAddress, $productName, $chargeAmount, $saved->customerId)
+                    : new ChargeResult(success: true);
+            }
+        } else {
+            [$expMonth, $expYear] = explode('/', $cardExpiry);
+
+            $chargeResult = app(CloverChargeService::class)->charge([
+                ...$billingAddress,
+                'product_Name' => $productName,
+                'amount' => $chargeAmount,
+                'cardNumber' => $cardNumber,
+                'expMonth' => (int) $expMonth,
+                'expYear' => (int) ('20'.$expYear),
+                'cvv' => $cardCvc,
+            ]);
+        }
 
         if (! $chargeResult->success) {
             PaymentLog::record(
@@ -2040,16 +2257,28 @@ new class extends Component
         // moved above, so a tokenize failure must never fail checkout — it just means this order
         // won't have a saved card yet (surfaces as the existing "no payment method on file" decline
         // on its first renewal attempt, recoverable via the dashboard's "Update Card" action).
-        try {
-            $tokenizeResult = app(EmpowerPaymentApiClient::class)->tokenize($cardNumber, $cardCvc);
-        } catch (EmpowerPaymentApiException $e) {
-            report($e);
-            $tokenizeResult = null;
+        if (! $this->usesCloverCardFields) {
+            try {
+                $tokenizeResult = app(EmpowerPaymentApiClient::class)->tokenize($cardNumber, $cardCvc);
+            } catch (EmpowerPaymentApiException $e) {
+                report($e);
+                $tokenizeResult = null;
+            }
+
+            $savedCardFields = $tokenizeResult ? [
+                'clover_card_token' => $tokenizeResult['token'],
+                'card_expiry_month' => (int) $expMonth,
+                'card_expiry_year' => (int) ('20'.$expYear),
+                'card_last_four' => $tokenizeResult['lastFour'],
+                'card_brand' => CardBrand::fromNumber($tokenizeResult['firstSix'] ?? $cardNumber),
+                'card_holder_name' => trim($cardName),
+                'mtbc_reference_number' => $tokenizeResult['referenceNumber'],
+            ] : [];
         }
 
         // Charge succeeded — only now do we create an account or any orders, so a decline never
         // leaves behind an orphaned guest account.
-        $welcomePassword = null;
+        $newAccount = false;
 
         if (auth()->guest()) {
             $generatedPassword = Str::password(16);
@@ -2068,7 +2297,8 @@ new class extends Component
                 'name' => '',
             ]);
 
-            $welcomePassword = $this->sendWelcomeUnlessLms($user, $generatedPassword, $packages);
+            $this->sendWelcome($user, $generatedPassword, $packages);
+            $newAccount = true;
 
             Auth::login($user);
             $this->newAccountEmail = $user->email;
@@ -2114,15 +2344,7 @@ new class extends Component
                 'terms_accepted_at' => now(),
                 'terms_accepted_ip' => request()->ip(),
                 'next_bill_date' => $cycle === BillingCycle::Monthly ? now()->addMonth() : now()->addYear(),
-                ...($tokenizeResult ? [
-                    'clover_card_token' => $tokenizeResult['token'],
-                    'card_expiry_month' => (int) $expMonth,
-                    'card_expiry_year' => (int) ('20'.$expYear),
-                    'card_last_four' => $tokenizeResult['lastFour'],
-                    'card_brand' => CardBrand::fromNumber($tokenizeResult['firstSix'] ?? $cardNumber),
-                    'card_holder_name' => trim($cardName),
-                    'mtbc_reference_number' => $tokenizeResult['referenceNumber'],
-                ] : []),
+                ...$savedCardFields,
             ]);
 
             ActivityLog::record(
@@ -2177,7 +2399,8 @@ new class extends Component
             $placedOrders[] = $order->setRelation('package', $package);
         }
 
-        $this->provisionLms($placedOrders, welcomePassword: $welcomePassword);
+        $this->announceLms($placedOrders, newAccount: $newAccount);
+        $this->dispatch('lms-access-changed');
 
         $discountCode?->increment('used_count');
         $this->appliedDiscountCodeId = null;
@@ -2205,7 +2428,7 @@ new class extends Component
      * Paid/charged. Card fields arrive as method arguments for the same reason as pay(): never
      * bound to a Livewire property, never logged, never persisted beyond the token MTBC returns.
      */
-    public function payFreeTrial(string $cardName = '', string $cardNumber = '', string $cardExpiry = '', string $cardCvc = '', bool $termsAccepted = false): void
+    public function payFreeTrial(string $cardName = '', string $cardNumber = '', string $cardExpiry = '', string $cardCvc = '', bool $termsAccepted = false, ?array $cloverCard = null): void
     {
         if ($this->refuseCardPaymentForPartner()) {
             return;
@@ -2217,7 +2440,7 @@ new class extends Component
 
         $cardNumber = preg_replace('/\D/', '', $cardNumber ?? '');
 
-        $this->validateBillingAndCardFields($cardName, $cardNumber, $cardExpiry, $cardCvc);
+        $this->validateBillingAndCardFields($cardName, $cardNumber, $cardExpiry, $cardCvc, $cloverCard);
 
         $this->validateTermsAcceptance($termsAccepted);
 
@@ -2247,32 +2470,51 @@ new class extends Component
             return;
         }
 
-        [$expMonth, $expYear] = explode('/', $cardExpiry);
-        $expMonth = (int) $expMonth;
-        $expYear = (int) ('20'.$expYear);
+        // The card is saved now and charged when the trial ends.
+        if ($this->usesCloverCardFields) {
+            $saved = app(CloverPayApiClient::class)->saveCard($cardName, auth()->user()?->email ?? $this->accountEmail, $this->pendingCloverCard['token']);
+            $savedCardFields = $saved->success ? $this->cloverSavedCardFields($saved->customerId, $this->pendingCloverCard, $cardName) : null;
+            $saveError = $saved->declineMessage;
+        } else {
+            [$expMonth, $expYear] = explode('/', $cardExpiry);
 
-        try {
-            $tokenizeResult = app(EmpowerPaymentApiClient::class)->tokenize($cardNumber, $cardCvc);
-        } catch (EmpowerPaymentApiException $e) {
-            report($e);
+            try {
+                $tokenizeResult = app(EmpowerPaymentApiClient::class)->tokenize($cardNumber, $cardCvc);
+                $savedCardFields = [
+                    'clover_card_token' => $tokenizeResult['token'],
+                    'card_expiry_month' => (int) $expMonth,
+                    'card_expiry_year' => (int) ('20'.$expYear),
+                    'card_last_four' => $tokenizeResult['lastFour'],
+                    'card_brand' => CardBrand::fromNumber($tokenizeResult['firstSix'] ?? $cardNumber),
+                    'card_holder_name' => trim($cardName),
+                    'mtbc_reference_number' => $tokenizeResult['referenceNumber'],
+                ];
+            } catch (EmpowerPaymentApiException $e) {
+                report($e);
+                $savedCardFields = null;
+            }
 
+            $saveError = null;
+        }
+
+        if ($savedCardFields === null) {
             PaymentLog::record(
                 success: false,
                 amount: 0,
                 user: auth()->user(),
                 guestEmail: auth()->guest() ? $this->accountEmail : null,
                 package: $package,
-                message: 'Free trial signup failed to tokenize the card.',
+                message: 'Free trial signup could not save the card'.($saveError ? ": {$saveError}" : '.'),
             );
 
-            $this->addError('cardNumber', 'We could not save your card. Please check your details and try again.');
+            $this->addError('cardNumber', $saveError ?? 'We could not save your card. Please check your details and try again.');
             $this->addError('payment', "Payment didn't go through. You haven't been charged.");
 
             return;
         }
 
         // Tokenize succeeded — only now do we create an account or any orders, same as pay().
-        $welcomePassword = null;
+        $newAccount = false;
 
         if (auth()->guest()) {
             $generatedPassword = Str::password(16);
@@ -2291,7 +2533,8 @@ new class extends Component
                 'name' => '',
             ]);
 
-            $welcomePassword = $this->sendWelcomeUnlessLms($user, $generatedPassword, collect([$package]));
+            $this->sendWelcome($user, $generatedPassword, collect([$package]));
+            $newAccount = true;
 
             Auth::login($user);
             $this->newAccountEmail = $user->email;
@@ -2333,13 +2576,7 @@ new class extends Component
             'terms_accepted_at' => now(),
             'terms_accepted_ip' => request()->ip(),
             'trial_ends_at' => now()->addDays($discountCode->trial_days),
-            'clover_card_token' => $tokenizeResult['token'],
-            'card_expiry_month' => $expMonth,
-            'card_expiry_year' => $expYear,
-            'card_last_four' => $tokenizeResult['lastFour'],
-            'card_brand' => CardBrand::fromNumber($tokenizeResult['firstSix'] ?? $cardNumber),
-            'card_holder_name' => trim($cardName),
-            'mtbc_reference_number' => $tokenizeResult['referenceNumber'],
+            ...$savedCardFields,
         ]);
 
         ActivityLog::record(
@@ -2373,7 +2610,8 @@ new class extends Component
 
         app(FinanceOrderForms::class)->sendNewOrder($order);
 
-        $this->provisionLms([$order->setRelation('package', $package)], welcomePassword: $welcomePassword);
+        $this->announceLms([$order->setRelation('package', $package)], newAccount: $newAccount);
+        $this->dispatch('lms-access-changed');
 
         $discountCode->increment('used_count');
         $this->appliedDiscountCodeId = null;
@@ -2429,9 +2667,44 @@ new class extends Component
      * Re-tokenizes a fresh card for an existing trial/subscription order, so a client whose stored
      * card is expired or was declined has a self-service way to fix it before cancellation.
      */
-    public function updateTrialCard(int $orderId, string $cardNumber = '', string $cardExpiry = '', string $cardCvc = ''): void
+    public function updateTrialCard(int $orderId, string $cardNumber = '', string $cardExpiry = '', string $cardCvc = '', ?array $cloverCard = null): bool
     {
         $order = Order::where('user_id', auth()->id())->findOrFail($orderId);
+
+        // CloverPayAPI: the new card is saved at Clover (a new customer), and renewals charge it.
+        // Also moves a subscription saved with the older API over to Clover.
+        if ($this->usesCloverCardFields) {
+            $this->resetErrorBag();
+            $card = $this->pendingCloverCard = $this->normaliseCloverCard($cloverCard);
+            $cardName = $order->card_holder_name ?: auth()->user()->name;
+
+            $validator = Validator::make(['cardName' => 'Card Holder', 'cloverCard' => $card], Arr::except($this->cloverCardRules(), 'cardName'), [
+                'cloverCard.token.required' => 'Please enter your card details.',
+                'cloverCard.required' => 'Please enter your card details.',
+            ]);
+
+            if ($validator->fails()) {
+                $this->addError('cardNumber', $validator->errors()->first());
+
+                return false;
+            }
+
+            $saved = app(CloverPayApiClient::class)->saveCard($cardName, auth()->user()->email, $card['token']);
+
+            if (! $saved->success) {
+                $this->addError('payment', $saved->declineMessage ?? 'We could not save your card. Please check your details and try again.');
+
+                return false;
+            }
+
+            $order->update($this->cloverSavedCardFields($saved->customerId, $card, $cardName));
+
+            ActivityLog::record('order.card_updated', 'Payment method updated for '.($order->package?->name ?? 'package').' (saved at Clover).', user: auth()->user(), order: $order);
+
+            unset($this->userOrders, $this->batchOrders, $this->currentOrder);
+
+            return true;
+        }
 
         $cardNumber = preg_replace('/\D/', '', $cardNumber ?? '');
 
@@ -2444,7 +2717,7 @@ new class extends Component
         } catch (ValidationException $e) {
             $this->setErrorBag($e->validator->errors());
 
-            return;
+            return false;
         }
 
         [$expMonth, $expYear] = explode('/', $cardExpiry);
@@ -2455,7 +2728,7 @@ new class extends Component
             report($e);
             $this->addError('payment', 'We could not save your card. Please check your details and try again.');
 
-            return;
+            return false;
         }
 
         $order->update([
@@ -2470,6 +2743,8 @@ new class extends Component
         ActivityLog::record('order.card_updated', 'Payment method updated for '.($order->package?->name ?? 'package').'.', user: auth()->user(), order: $order);
 
         unset($this->userOrders, $this->batchOrders, $this->currentOrder);
+
+        return true;
     }
 
     /** @return array<string, mixed> */
@@ -2497,12 +2772,13 @@ new class extends Component
             ? $practice->logo_path
             : ($this->logoFile ? $this->logoFile->store('logos', 'public') : $practice->logo_path);
 
+        // Whatever the partner (CareCloud / talkEHR) supplied can only be changed there.
         $practice->update([
-            'name' => $practice->is_profile_locked ? $practice->name : $this->practiceName,
+            'name' => $practice->is_profile_locked || $practice->isPartnerLocked('name') ? $practice->name : $this->practiceName,
             'logo_path' => $logoPath,
-            'address' => $this->practiceAddress ?: null,
-            'specialty' => $this->specialty ?: null,
-            'billable_providers_count' => $this->billableProviders,
+            'address' => $practice->isPartnerLocked('address') ? $practice->address : ($this->practiceAddress ?: null),
+            'specialty' => $practice->isPartnerLocked('specialty') ? $practice->specialty : ($this->specialty ?: null),
+            'billable_providers_count' => $practice->isPartnerLocked('billable_providers_count') ? $practice->billable_providers_count : $this->billableProviders,
             'is_profile_locked' => true,
             'locked_at' => $practice->locked_at ?? now(),
         ]);
@@ -2691,10 +2967,6 @@ new class extends Component
             }
         }
 
-        // The LMS account already exists from when the order was placed. Running again now that the
-        // intake has the practice's own address adds that state's course if it differs (safe to repeat).
-        $this->provisionLms($orders, perOrder: false);
-
         $primarySubmission->refresh();
         $primarySubmission->setRelation('order', $primaryOrder);
 
@@ -2752,35 +3024,6 @@ new class extends Component
     public function clearJustSubmitted(): void
     {
         $this->justSubmitted = false;
-    }
-
-    /** Toggles one "What's next" dashboard checklist item — clicking its circle marks it done,
-     *  clicking again un-marks it, matching the checklist's own click-to-toggle behavior. */
-    public function toggleNextStep(string $key): void
-    {
-        $practice = $this->practice;
-
-        if (! $practice) {
-            return;
-        }
-
-        $steps = $practice->dashboard_next_steps ?? [];
-        $steps = in_array($key, $steps, true) ? array_values(array_diff($steps, [$key])) : [...$steps, $key];
-        $practice->update(['dashboard_next_steps' => $steps]);
-        unset($this->practice);
-    }
-
-    /** Marks one "What's next" item done — used by its action button (download/copy/etc.), which
-     *  only ever marks done, never un-marks (that's toggleNextStep()'s job via the checkbox). */
-    public function markNextStepDone(string $key): void
-    {
-        $practice = $this->practice;
-        $steps = $practice?->dashboard_next_steps ?? [];
-
-        if ($practice && ! in_array($key, $steps, true)) {
-            $practice->update(['dashboard_next_steps' => [...$steps, $key]]);
-            unset($this->practice);
-        }
     }
 
     public function replyToReviewerQuestion(int $questionId): void
@@ -2853,7 +3096,7 @@ $progressPct = match (true) {
 };
 @endphp
 
-<div class="space-y-4 xl:space-y-0 xl:grid xl:grid-cols-[1fr_320px] xl:gap-6 xl:items-start">
+<div class="space-y-4 {{ $step === 5 ? 'mx-auto w-full max-w-[87.5rem]' : 'xl:space-y-0 xl:grid xl:grid-cols-[1fr_320px] xl:gap-6 xl:items-start' }}">
 
     {{-- ── Portal preview hero ── --}}
     @php
@@ -2874,6 +3117,7 @@ $progressPct = match (true) {
     the main content — same container, same margins, just a second track — and sticks in place
     as that (taller) main column scrolls. Below xl there isn't room for a second column, so it
     stays exactly as it's always been: a static banner at the top of the page. --}}
+    @if($step !== 5)
     <div class="rounded-[1.25rem] p-4 sm:p-4 xl:col-start-2 xl:row-start-1 xl:sticky xl:top-24"
         style="background: radial-gradient(circle at top right, rgba(118,200,192,0.2), transparent 32%), linear-gradient(145deg, #12304f 0%, #1c416a 100%);">
         <div class="flex flex-col lg:flex-row xl:flex-col lg:items-center xl:items-stretch gap-5">
@@ -2926,6 +3170,7 @@ $progressPct = match (true) {
         @endif
     </div>
 </div>
+@endif
 
 {{-- ── Main column (everything but the hero) — its own track in the xl grid above ── --}}
 <div class="xl:col-start-1 xl:row-start-1 min-w-0 space-y-4">
@@ -3070,7 +3315,7 @@ $progressPct = match (true) {
                 @endif
         </div>
         @elseif($this->partnerBilledClient)
-        @if($milestone >= 1)
+        @if($milestone >= 1 && ! $this->reviewingPartnerPlan)
         <div class="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_320px] gap-3 items-stretch">
             <section
                 class="bg-white border border-empower-border rounded-[1.25rem] shadow-[0_18px_50px_rgba(10,32,55,0.08)] p-5">
@@ -3089,28 +3334,19 @@ $progressPct = match (true) {
                             auth()->user()->practice?->billable_providers_count }} billable provider{{
                             auth()->user()->practice?->billable_providers_count === 1 ? '' : 's' }}</p>
                     </div>
-                    @if(auth()->user()->practice?->source_system)
-                    <a href="{{ route('orders.order-form', $order) }}" target="_blank" rel="noopener"
-                        class="inline-flex items-center gap-1.5 rounded-full bg-[#edf6ff] px-3 py-1 text-xs font-bold text-[#0b5ea8] hover:bg-[#e2f0ff] transition-colors">
-                        <span aria-hidden="true">↓</span> Order form
-                    </a>
-                    @else
                     <span
                         class="inline-flex items-center gap-1.5 rounded-full bg-[#e6f6ef] px-3 py-1 text-xs font-bold text-[#117a51]">
                         <span aria-hidden="true">&#10003;</span> Linked
                     </span>
-                    @endif
                 </div>
                 @endforeach
-                @include('components.portal._lms-order-cta', ['orders' => $this->batchOrders])
             </section>
             <aside class="flex flex-col justify-between bg-[#f2f8fd] border border-[#d4e5f1] rounded-[1.25rem] p-5">
                 <div>
                     <p class="text-xs font-extrabold uppercase tracking-widest text-[#1a7aad] mb-1">Next step</p>
                     <h3 class="text-lg font-semibold text-navy mb-2">Start your practice intake</h3>
-                    <p class="text-sm text-empower-muted">Your billing stays with {{
-                        auth()->user()->practice?->source_system === 'cch' ? 'CareCloud' : 'talkEHR' }}. Continue to add
-                        the details needed for your compliance documents.</p>
+                    <p class="text-sm text-empower-muted">Continue to add the details needed for your compliance
+                        documents.</p>
                 </div>
                 <button wire:click="goToStep(2)" wire:target="goToStep(2)" wire:loading.attr="disabled"
                     class="mt-5 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[#12304f] px-5 py-3 text-sm font-bold text-white hover:bg-[#0c233b] transition-colors disabled:opacity-50">
@@ -3119,6 +3355,9 @@ $progressPct = match (true) {
                         <x-spinner class="h-3.5 w-3.5" /> Loading&hellip;
                     </span>
                 </button>
+                <button type="button" wire:click="$set('reviewingPartnerPlan', true)" data-back-to-plan
+                    class="mt-3 inline-flex items-center justify-center gap-1 text-sm font-semibold text-[#5d6e7f] hover:text-[#173045] hover:underline transition-colors">&larr;
+                    Back</button>
             </aside>
         </div>
         @elseif(! $this->selectedPackage)
@@ -3136,6 +3375,7 @@ $progressPct = match (true) {
         @else
         @php
         $partnerName = auth()->user()->practice?->source_system === 'cch' ? 'CareCloud' : 'talkEHR';
+        $reviewingPlan = $milestone >= 1;
         $partnerCycle = $this->currentBillingCycle();
         if ($partnerCycle === BillingCycle::Monthly && ! $this->selectedPackage->hasMonthlyPricing()) {
         $partnerCycle = BillingCycle::Annual;
@@ -3165,13 +3405,34 @@ $progressPct = match (true) {
                             <p class="text-xs font-semibold uppercase tracking-wide text-empower-muted">Selected package
                             </p>
                             <p class="text-lg font-semibold text-[#173045]">{{ $this->selectedPackage->name }}</p>
-                            <p class="text-sm text-empower-muted">{{ $this->currentBillingCycle()->period() }}
-                                subscription</p>
+                            <p class="text-sm text-empower-muted">{{ $partnerCycle->label() }} subscription</p>
                         </div>
+                        @unless($reviewingPlan)
                         <a href="{{ route('home') }}#pricing"
                             class="text-sm font-semibold text-[#1a7aad] hover:underline">Change package</a>
+                        @endunless
                     </div>
                 </div>
+
+                <fieldset @disabled($reviewingPlan) class="min-w-0 border-0 p-0 m-0" @if($reviewingPlan) data-plan-review @endif>
+                @if(! $this->selectedPackage->isCustomQuote())
+                <div class="mb-5">
+                    <p class="block text-sm font-semibold text-[#173045] mb-1" id="partner-billing-cycle-label">Billing frequency</p>
+                    @if($this->selectedPackage->hasMonthlyPricing())
+                    <div role="radiogroup" aria-labelledby="partner-billing-cycle-label" class="inline-flex rounded-xl border border-empower-border bg-[#f8fbfd] p-1">
+                        @foreach([BillingCycle::Monthly, BillingCycle::Annual] as $option)
+                        <label wire:key="partner-cycle-{{ $option->value }}"
+                            class="cursor-pointer rounded-lg px-4 py-2 text-sm font-semibold transition-colors {{ $partnerCycle === $option ? 'bg-[#12304f] text-white shadow-sm' : 'text-[#173045] hover:bg-white' }}">
+                            <input type="radio" wire:model.live="billingCycle" value="{{ $option->value }}" class="sr-only">
+                            {{ $option->label() }}
+                        </label>
+                        @endforeach
+                    </div>
+                    @else
+                    <p class="text-sm text-empower-muted">This package is billed annually.</p>
+                    @endif
+                </div>
+                @endif
 
                 <div class="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
                     <div class="flex-1">
@@ -3181,14 +3442,18 @@ $progressPct = match (true) {
                         <p class="text-xs text-empower-muted mb-2">Physicians and non-physician practitioners billing
                             under your group NPI.</p>
                         @error('billableProviders') <p class="mb-2 text-xs text-red-600">{{ $message }}</p> @enderror
+                        @php $providersLocked = (bool) $this->practice?->isPartnerLocked('billable_providers_count'); @endphp
+                        @if($providersLocked)
+                        <p class="mb-2 text-xs text-[#5d6e7f]" data-partner-locked="billable_providers_count">From your {{ $partnerName }} account. To change it, update it there.</p>
+                        @endif
                         <div class="flex items-center gap-2">
-                            <button type="button" wire:click="decrementProviders" aria-label="Fewer providers"
-                                class="h-10 w-10 rounded-lg border border-empower-border text-navy font-bold hover:bg-page">&minus;</button>
+                            <button type="button" wire:click="decrementProviders" aria-label="Fewer providers" @disabled($providersLocked)
+                                class="h-10 w-10 rounded-lg border border-empower-border text-navy font-bold hover:bg-page disabled:opacity-40 disabled:cursor-not-allowed">&minus;</button>
                             <input id="partner-billable-providers" wire:model.live="billableProviders" type="number"
-                                min="0" max="9999" aria-label="Billable providers"
-                                class="w-24 rounded-lg border border-empower-border bg-white px-2 py-2 text-center text-sm font-semibold text-[#173045]">
-                            <button type="button" wire:click="incrementProviders" aria-label="More providers"
-                                class="h-10 w-10 rounded-lg border border-empower-border text-navy font-bold hover:bg-page">&plus;</button>
+                                min="1" max="9999" step="1" aria-label="Billable providers" @readonly($providersLocked)
+                                class="w-24 rounded-lg border border-empower-border {{ $providersLocked ? 'bg-[#f0f4f8] cursor-not-allowed' : 'bg-white' }} px-2 py-2 text-center text-sm font-semibold text-[#173045]">
+                            <button type="button" wire:click="incrementProviders" aria-label="More providers" @disabled($providersLocked)
+                                class="h-10 w-10 rounded-lg border border-empower-border text-navy font-bold hover:bg-page disabled:opacity-40 disabled:cursor-not-allowed">&plus;</button>
                         </div>
                     </div>
                     @if($this->billableProviders <= 0) <span
@@ -3197,6 +3462,7 @@ $progressPct = match (true) {
                         </span>
                         @endif
                 </div>
+                </fieldset>
             </section>
 
             <aside
@@ -3232,6 +3498,10 @@ $progressPct = match (true) {
                     <p class="mt-2 text-xs text-empower-muted">We’ll send the order form to our billing team; the rest
                         of your intake workflow is unchanged.</p>
                 </div>
+                @if($reviewingPlan)
+                <button type="button" wire:click="$set('reviewingPartnerPlan', false)" data-forward-to-connected
+                    class="mt-5 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[#12304f] px-5 py-3 text-sm font-bold text-white hover:bg-[#0c233b] transition-colors">Continue &rarr;</button>
+                @else
                 <button wire:click="continuePartnerCheckout" wire:target="continuePartnerCheckout"
                     wire:loading.attr="disabled" @disabled($this->billableProviders < 1)
                         class="mt-5 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[#12304f] px-5 py-3 text-sm font-bold text-white hover:bg-[#0c233b] transition-colors disabled:cursor-not-allowed disabled:opacity-50">
@@ -3242,6 +3512,7 @@ $progressPct = match (true) {
                             <x-spinner class="h-3.5 w-3.5" /> Setting up&hellip;
                         </span>
                 </button>
+                @endif
             </aside>
         </div>
         @endif
@@ -3526,7 +3797,7 @@ $progressPct = match (true) {
                 <div class="flex items-center gap-2 flex-shrink-0">
                     <button type="button" wire:click="decrementProviders" aria-label="Fewer providers"
                         class="h-9 w-9 rounded-lg border border-empower-border text-navy font-bold hover:bg-page transition-colors">&minus;</button>
-                    <input wire:model.live="billableProviders" type="number" min="0" max="9999"
+                    <input wire:model.live="billableProviders" type="number" min="1" max="9999" step="1" inputmode="numeric"
                         aria-label="Billable providers"
                         class="w-16 text-center rounded-lg border border-empower-border bg-[#f8fbfd] px-2 py-2 text-sm text-empower-text focus:outline-none focus:ring-2 focus:ring-accent focus:border-transparent transition">
                     <button type="button" wire:click="incrementProviders" aria-label="More providers"
@@ -3535,10 +3806,26 @@ $progressPct = match (true) {
             </div>
         </div>
 
+        @php
+        // CloverPayAPI: Clover's secure card fields instead of our own card inputs.
+        $cloverFields = $this->usesCloverCardFields;
+        $cloverConfig = $cloverFields ? [
+            'sdkUrl' => config('services.clover_pay.sdk_url'),
+            'publicKey' => config('services.clover_pay.public_key'),
+            'merchantId' => config('services.clover_pay.merchant_id'),
+            'prefix' => 'checkout-card',
+        ] : null;
+        // The card arguments each Livewire call gets: our inputs, or the Clover token.
+        $cardArgs = $cloverFields
+            ? "\$refs.cardName.value, '', '', ''"
+            : '$refs.cardName.value, $refs.cardNumber.value, $refs.cardExpiry.value, $refs.cardCvc.value';
+        @endphp
         <div x-data="{
-                    cardNameValid: false, cardNumberValid: false, cardExpiryError: '', cardCvcValid: false, showTerms: false, termsAccepted: false,
+                    @if($cloverFields) ...cloverCardFields(@js($cloverConfig)), cloverCard: null, @endif
+                    cardNameValid: false, cardNameTouched: false, cardNumberValid: false, cardExpiryError: '', cardCvcValid: false, showTerms: false, termsAccepted: false,
                     msaOpened: @js(session()->has(CareCloudMsaController::SESSION_KEY)),
                 }"
+            @if($cloverFields) x-init="mountCardFields()" @endif
             class="flex flex-col bg-white border border-empower-border rounded-[1.25rem] shadow-[0_18px_50px_rgba(10,32,55,0.08)] p-4">
             <p class="text-xs font-extrabold uppercase tracking-widest text-empower-muted mb-1">Step 1.2</p>
             <h3 class="text-lg font-semibold text-navy mb-1">Payment Details</h3>
@@ -3559,11 +3846,24 @@ $progressPct = match (true) {
                             class="text-red-500">*</span></label>
                     <input x-ref="cardName" type="text" placeholder="Jane Provider" maxlength="255"
                         x-on:input="cardNameValid = /^[\p{L}\s.'-]+$/u.test($el.value.trim())"
+                        x-on:blur="cardNameTouched = true"
                         class="w-full rounded-xl border border-empower-border bg-[#f8fbfd] px-4 py-2.5 text-sm text-empower-text focus:outline-none focus:ring-2 focus:ring-accent focus:border-transparent transition">
-                    @error('cardName') <p x-show="!cardNameValid" class="mt-1 text-xs text-red-600">{{ $message }}
+                    @error('cardName') <p wire:key="card-name-error" x-show="!cardNameValid" class="mt-1 text-xs text-red-600">{{ $message }}
                     </p>
+                    @else
+                    <p wire:key="card-name-hint" x-show="cardNameTouched && ! cardNameValid" x-cloak class="mt-1 text-xs text-red-600">Enter the name on the card, using letters, spaces, periods, apostrophes and hyphens only.</p>
                     @enderror
                 </div>
+                @if($cloverFields)
+                {{-- Card number beside the name; expiry, CVC and ZIP on the row below. --}}
+                <div>
+                    @include('components.portal._clover-card-fields', ['prefix' => 'checkout-card', 'part' => 'number'])
+                    @error('cardNumber') <p class="mt-1 text-xs text-red-600" data-card-error>{{ $message }}</p> @enderror
+                </div>
+                <div class="sm:col-span-2">
+                    @include('components.portal._clover-card-fields', ['prefix' => 'checkout-card', 'part' => 'rest'])
+                </div>
+                @else
                 <div>
                     <label class="block text-sm font-semibold text-[#31465b] mb-1.5">Card number <span
                             class="text-red-500">*</span></label>
@@ -3609,6 +3909,7 @@ $progressPct = match (true) {
                     @error('cardCvc') <p x-show="!cardCvcValid" class="mt-1 text-xs text-red-600">{{ $message }}</p>
                     @enderror
                 </div>
+                @endif
             </div>
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-3"
                 x-data="addressAutocomplete({ address1: 'billingAddress1', city: 'billingCity', state: 'billingState', zip: 'billingZip' })">
@@ -3644,9 +3945,13 @@ $progressPct = match (true) {
                     <div>
                         <label class="block text-sm font-semibold text-[#31465b] mb-1.5">State <span
                                 class="text-red-500">*</span></label>
-                        <input wire:model.live="billingState" type="text" placeholder="NJ or New Jersey" required
-                            maxlength="50" data-ac-field="billingState"
-                            class="w-full rounded-xl border {{ $errors->has('billingState') ? 'border-red-400' : 'border-empower-border' }} bg-[#f8fbfd] px-4 py-2.5 text-sm text-empower-text focus:outline-none focus:ring-2 focus:ring-accent focus:border-transparent transition">
+                        <select wire:model.live="billingState" required data-ac-field="billingState" autocomplete="address-level1"
+                            class="w-full rounded-xl border {{ $errors->has('billingState') ? 'border-red-400' : 'border-empower-border' }} bg-[#f8fbfd] px-3 py-2.5 text-sm text-empower-text focus:outline-none focus:ring-2 focus:ring-accent focus:border-transparent transition">
+                            <option value="">Select state</option>
+                            @foreach(UsStates::STATES as $stateCode => $stateName)
+                            <option value="{{ $stateCode }}">{{ $stateCode }} &ndash; {{ $stateName }}</option>
+                            @endforeach
+                        </select>
                         @error('billingState') <p class="mt-1 text-xs text-red-600">{{ $message }}</p> @enderror
                     </div>
                     <div>
@@ -3662,7 +3967,12 @@ $progressPct = match (true) {
 
             <div class="mt-auto pt-5 flex justify-end">
                 <button
-                    x-on:click="$wire.validatePayment($refs.cardName.value, $refs.cardNumber.value, $refs.cardExpiry.value, $refs.cardCvc.value).then((valid) => { if (valid) showTerms = true })"
+                    @if($cloverFields)
+                    {{-- A fresh one-time token per attempt; the card is checked by Clover before the terms popup. When the card isn't ready, the other fields are still checked so every problem shows at once. --}}
+                    x-on:click="cloverCard = await cardToken(); if (! cloverCard) { await $wire.validatePayment({{ $cardArgs }}, null); return; } $wire.validatePayment({{ $cardArgs }}, cloverCard).then((valid) => { if (valid) { showTerms = true } else { cloverCard = null } })"
+                    @else
+                    x-on:click="$wire.validatePayment({{ $cardArgs }}).then((valid) => { if (valid) showTerms = true })"
+                    @endif
                     class="inline-flex items-center gap-1 rounded bg-accent px-5 py-2 text-sm font-bold text-navy-dark hover:bg-accent-dark transition-colors"
                     wire:loading.attr="disabled" wire:loading.class="opacity-70 cursor-not-allowed"
                     wire:target="validatePayment">
@@ -3713,7 +4023,7 @@ $progressPct = match (true) {
                         @if($this->isFreeTrialCheckout)
                         <button type="button" wire:key="terms-confirm-payfreetrial" x-on:click="
                                     if (!navigator.onLine) { $dispatch('toast', { message: 'You\'re offline. Reconnect to the internet, then try again.', type: 'error' }); return; }
-                                    $wire.payFreeTrial($refs.cardName.value, $refs.cardNumber.value, $refs.cardExpiry.value, $refs.cardCvc.value, termsAccepted).finally(() => showTerms = false)
+                                    $wire.payFreeTrial({{ $cardArgs }}, termsAccepted{{ $cloverFields ? ', cloverCard' : '' }}).finally(() => { showTerms = false{{ $cloverFields ? '; cloverCard = null' : '' }} })
                                 " :disabled="!termsAccepted"
                             :class="!termsAccepted ? 'opacity-50 cursor-not-allowed' : 'hover:bg-accent-dark'"
                             class="inline-flex items-center gap-1 rounded bg-accent px-5 py-2 text-sm font-bold text-navy-dark transition-colors"
@@ -3729,7 +4039,7 @@ $progressPct = match (true) {
                         @else
                         <button type="button" wire:key="terms-confirm-pay" x-on:click="
                                     if (!navigator.onLine) { $dispatch('toast', { message: 'You\'re offline. Reconnect to the internet, then try again.', type: 'error' }); return; }
-                                    $wire.pay($refs.cardName.value, $refs.cardNumber.value, $refs.cardExpiry.value, $refs.cardCvc.value, termsAccepted).finally(() => showTerms = false)
+                                    $wire.pay({{ $cardArgs }}, termsAccepted{{ $cloverFields ? ', cloverCard' : '' }}).finally(() => { showTerms = false{{ $cloverFields ? '; cloverCard = null' : '' }} })
                                 " :disabled="!termsAccepted"
                             :class="!termsAccepted ? 'opacity-50 cursor-not-allowed' : 'hover:bg-accent-dark'"
                             class="inline-flex items-center gap-1 rounded bg-accent px-5 py-2 text-sm font-bold text-navy-dark transition-colors"
@@ -3770,8 +4080,8 @@ $progressPct = match (true) {
     <div class="bg-white border border-[#dbe4ee] rounded-[1.25rem] shadow-[0_18px_50px_rgba(10,32,55,0.08)] p-5">
         <div
             class="flex items-center gap-2 rounded-xl bg-[#edf6ff] border border-[#bfdcf3] px-4 py-3 mb-4 text-sm text-[#12304f]">
-            You're updating practice details for an already-paid plan. Documents you've already generated will be marked
-            outdated until you regenerate them.
+            You're updating practice details for an already-paid plan. Documents you've already received will be marked
+            outdated until our compliance team prepares updated versions. You can request an update from your dashboard.
         </div>
         <h2 class="text-lg font-semibold text-[#12304f] mb-1">Update Your Practice Details</h2>
         <p class="text-sm text-[#5d6e7f] mb-5">This information is inserted directly into your compliance documents —
@@ -3818,9 +4128,9 @@ $progressPct = match (true) {
                     @endif
                 </label>
                 <input wire:model.live="practiceName" type="text" placeholder="Riverside Family Medicine" required
-                    maxlength="150" {{ $this->practice?->is_profile_locked ? 'disabled' : '' }}
+                    maxlength="150" {{ $this->practice?->is_profile_locked || $this->practice?->isPartnerLocked('name') ? 'disabled' : '' }}
                 class="w-full rounded-xl border {{ $errors->has('practiceName') ? 'border-red-400' : 'border-[#dbe4ee]'
-                }} {{ $this->practice?->is_profile_locked ? 'bg-[#f0f4f8] cursor-not-allowed' : 'bg-[#f8fbfd]' }} px-4
+                }} {{ $this->practice?->is_profile_locked || $this->practice?->isPartnerLocked('name') ? 'bg-[#f0f4f8] cursor-not-allowed' : 'bg-[#f8fbfd]' }} px-4
                 py-2.5 text-sm text-[#173045] focus:outline-none focus:ring-2 focus:ring-[#009bde]
                 focus:border-transparent transition">
                 @error('practiceName') <p class="mt-1 text-xs text-red-600">{{ $message }}</p> @enderror
@@ -3829,16 +4139,16 @@ $progressPct = match (true) {
             <div class="sm:col-span-2">
                 <label class="block text-sm font-semibold text-[#31465b] mb-1.5">Practice Address <span
                         class="text-red-500">*</span></label>
-                <input wire:model.live="practiceAddress" type="text" placeholder="123 Main St, Springfield, IL"
-                    class="w-full rounded-xl border {{ $errors->has('practiceAddress') ? 'border-red-400' : 'border-[#dbe4ee]' }} bg-[#f8fbfd] px-4 py-2.5 text-sm text-[#173045] focus:outline-none focus:ring-2 focus:ring-[#009bde] focus:border-transparent transition">
+                <input wire:model.live="practiceAddress" type="text" placeholder="123 Main St, Springfield, IL" @readonly($this->practice?->isPartnerLocked('address'))
+                    class="w-full rounded-xl border {{ $errors->has('practiceAddress') ? 'border-red-400' : 'border-[#dbe4ee]' }} {{ $this->practice?->isPartnerLocked('address') ? 'bg-[#f0f4f8] cursor-not-allowed' : 'bg-[#f8fbfd]' }} px-4 py-2.5 text-sm text-[#173045] focus:outline-none focus:ring-2 focus:ring-[#009bde] focus:border-transparent transition">
                 @error('practiceAddress') <p class="mt-1 text-xs text-red-600">{{ $message }}</p> @enderror
             </div>
 
             <div>
                 <label class="block text-sm font-semibold text-[#31465b] mb-1.5">Specialty <span
                         class="text-red-500">*</span></label>
-                <select wire:model.live="specialty"
-                    class="w-full rounded-xl border {{ $errors->has('specialty') ? 'border-red-400' : 'border-[#dbe4ee]' }} bg-[#f8fbfd] px-4 py-2.5 text-sm text-[#173045] focus:outline-none focus:ring-2 focus:ring-[#009bde] focus:border-transparent transition">
+                <select wire:model.live="specialty" @disabled($this->practice?->isPartnerLocked('specialty'))
+                    class="w-full rounded-xl border {{ $errors->has('specialty') ? 'border-red-400' : 'border-[#dbe4ee]' }} {{ $this->practice?->isPartnerLocked('specialty') ? 'bg-[#f0f4f8] cursor-not-allowed' : 'bg-[#f8fbfd]' }} px-4 py-2.5 text-sm text-[#173045] focus:outline-none focus:ring-2 focus:ring-[#009bde] focus:border-transparent transition">
                     <option value="">Select your specialty</option>
                     @if($specialty !== '' && ! in_array($specialty, Practice::SPECIALTIES, true))
                     <option value="{{ $specialty }}" selected>{{ $specialty }}</option>
@@ -3853,8 +4163,8 @@ $progressPct = match (true) {
             <div>
                 <label class="block text-sm font-semibold text-[#31465b] mb-1.5">Billable Providers <span
                         class="text-red-500">*</span></label>
-                <input wire:model.live="billableProviders" type="number" min="1"
-                    class="w-full rounded-xl border {{ $errors->has('billableProviders') ? 'border-red-400' : 'border-[#dbe4ee]' }} bg-[#f8fbfd] px-4 py-2.5 text-sm text-[#173045] focus:outline-none focus:ring-2 focus:ring-[#009bde] focus:border-transparent transition">
+                <input wire:model.live="billableProviders" type="number" min="1" @readonly($this->practice?->isPartnerLocked('billable_providers_count'))
+                    class="w-full rounded-xl border {{ $errors->has('billableProviders') ? 'border-red-400' : 'border-[#dbe4ee]' }} {{ $this->practice?->isPartnerLocked('billable_providers_count') ? 'bg-[#f0f4f8] cursor-not-allowed' : 'bg-[#f8fbfd]' }} px-4 py-2.5 text-sm text-[#173045] focus:outline-none focus:ring-2 focus:ring-[#009bde] focus:border-transparent transition">
                 @error('billableProviders') <p class="mt-1 text-xs text-red-600">{{ $message }}</p> @enderror
             </div>
         </div>
@@ -4621,37 +4931,6 @@ $progressPct = match (true) {
             confirmCancel(orderId, message) { this.confirmCancelOrderId = orderId; this.confirmCancelMessage = message; },
         }">
     <div class="space-y-4">
-        <div class="bg-white border border-[#dbe4ee] rounded-[1.25rem] shadow-[0_18px_50px_rgba(10,32,55,0.08)] p-5">
-            <p class="text-xs font-extrabold uppercase tracking-widest text-[#5d6e7f] mb-1">Step 5</p>
-            <h2 class="text-lg font-semibold text-[#12304f] mb-1">Dashboard</h2>
-            <p class="text-sm text-[#5d6e7f] mb-5">Your history, payments and generated documents for
-                {{ $this->practice?->name ?: 'your practice' }}.</p>
-
-            @php
-            $dashOrderForCards = $this->currentOrder;
-            $invoiceLabel = $dashOrderForCards?->billing_cycle === \App\Enums\BillingCycle::Annual ? 'Invoice / Year' :
-            'Invoice / Month';
-            $invoiceAmount = (float) ($dashOrderForCards?->original_price ?? 0);
-            @endphp
-            <div class="grid grid-cols-2 sm:grid-cols-3 gap-3">
-                <div class="rounded-xl border border-[#dbe4ee] bg-[#f8fbfd] px-4 py-3">
-                    <p class="text-[10px] font-extrabold uppercase tracking-wide text-[#8592a1] mb-1">Package</p>
-                    <p class="text-base font-bold text-[#173045]">{{ $dashOrderForCards?->package?->name ?? '—' }}</p>
-                </div>
-                <div class="rounded-xl border border-[#dbe4ee] bg-[#f8fbfd] px-4 py-3">
-                    <p class="text-[10px] font-extrabold uppercase tracking-wide text-[#8592a1] mb-1">{{ $invoiceLabel
-                        }}</p>
-                    <p class="text-base font-bold text-[#173045]">${{ number_format($invoiceAmount, $invoiceAmount ==
-                        floor($invoiceAmount) ? 0 : 2) }}</p>
-                </div>
-                <div class="rounded-xl border border-[#dbe4ee] bg-[#f8fbfd] px-4 py-3">
-                    <p class="text-[10px] font-extrabold uppercase tracking-wide text-[#8592a1] mb-1">Renews</p>
-                    <p class="text-base font-bold text-[#173045]">{{ $dashOrderForCards?->next_bill_date?->format('M j,
-                        Y') ?? '—' }}</p>
-                </div>
-            </div>
-        </div>
-
         @php $dashOrder = $this->currentOrder; @endphp
         @if($dashOrder && ! $dashOrder->blockedFromAiGeneration() && $dashOrder->payment_status ===
         PaymentStatus::Trialing)
@@ -4683,6 +4962,27 @@ $progressPct = match (true) {
             <div x-data="{ showUpdateCard: false }" class="w-full">
                 <button type="button" x-on:click="showUpdateCard = ! showUpdateCard"
                     class="text-xs font-semibold text-blue-800 hover:underline">Update Card</button>
+                @if($this->usesCloverCardFields)
+                {{-- Clover's secure fields, loaded when the form opens. --}}
+                <div x-show="showUpdateCard" x-cloak class="mt-2 max-w-xl"
+                    x-data="cloverCardFields(@js([
+                        'sdkUrl' => config('services.clover_pay.sdk_url'),
+                        'publicKey' => config('services.clover_pay.public_key'),
+                        'merchantId' => config('services.clover_pay.merchant_id'),
+                        'prefix' => 'update-card-'.$dashOrder->id,
+                        'compact' => true,
+                    ]))"
+                    x-effect="if (showUpdateCard) $nextTick(() => mountCardFields())">
+                    @include('components.portal._clover-card-fields', ['prefix' => 'update-card-'.$dashOrder->id, 'compact' => true])
+                    <button type="button"
+                        x-on:click="const card = await cardToken(); if (! card) return; $wire.updateTrialCard({{ $dashOrder->id }}, '', '', '', card).then((saved) => { if (saved) showUpdateCard = false })"
+                        wire:loading.attr="disabled" wire:target="updateTrialCard"
+                        class="mt-2 rounded-lg bg-navy px-3 py-1.5 text-xs font-bold text-white hover:bg-navy-dark transition-colors">
+                        <span wire:loading.remove wire:target="updateTrialCard">Save Card</span>
+                        <span wire:loading.inline-flex wire:target="updateTrialCard" class="inline-flex items-center gap-1.5"><x-spinner class="h-3 w-3" /> Saving…</span>
+                    </button>
+                </div>
+                @else
                 <div x-show="showUpdateCard" x-cloak class="mt-2 flex flex-wrap items-end gap-2">
                     <input x-ref="cardNumber" type="text" placeholder="Card number" inputmode="numeric" maxlength="16"
                         x-on:input="$el.value = $el.value.replace(/[^0-9]/g, '').slice(0, 16)"
@@ -4703,6 +5003,7 @@ $progressPct = match (true) {
                         Save Card
                     </button>
                 </div>
+                @endif
                 @error('cardNumber') <p class="mt-1 text-xs text-red-600">{{ $message }}</p> @enderror
                 @error('cardExpiry') <p class="mt-1 text-xs text-red-600">{{ $message }}</p> @enderror
                 @error('cardCvc') <p class="mt-1 text-xs text-red-600">{{ $message }}</p> @enderror
@@ -4725,6 +5026,27 @@ $progressPct = match (true) {
             <div x-data="{ showUpdateCard: false }" class="w-full">
                 <button type="button" x-on:click="showUpdateCard = ! showUpdateCard"
                     class="text-xs font-semibold text-amber-800 hover:underline">Update Card</button>
+                @if($this->usesCloverCardFields)
+                {{-- Clover's secure fields, loaded when the form opens. --}}
+                <div x-show="showUpdateCard" x-cloak class="mt-2 max-w-xl"
+                    x-data="cloverCardFields(@js([
+                        'sdkUrl' => config('services.clover_pay.sdk_url'),
+                        'publicKey' => config('services.clover_pay.public_key'),
+                        'merchantId' => config('services.clover_pay.merchant_id'),
+                        'prefix' => 'update-card-'.$dashOrder->id,
+                        'compact' => true,
+                    ]))"
+                    x-effect="if (showUpdateCard) $nextTick(() => mountCardFields())">
+                    @include('components.portal._clover-card-fields', ['prefix' => 'update-card-'.$dashOrder->id, 'compact' => true])
+                    <button type="button"
+                        x-on:click="const card = await cardToken(); if (! card) return; $wire.updateTrialCard({{ $dashOrder->id }}, '', '', '', card).then((saved) => { if (saved) showUpdateCard = false })"
+                        wire:loading.attr="disabled" wire:target="updateTrialCard"
+                        class="mt-2 rounded-lg bg-navy px-3 py-1.5 text-xs font-bold text-white hover:bg-navy-dark transition-colors">
+                        <span wire:loading.remove wire:target="updateTrialCard">Save Card</span>
+                        <span wire:loading.inline-flex wire:target="updateTrialCard" class="inline-flex items-center gap-1.5"><x-spinner class="h-3 w-3" /> Saving…</span>
+                    </button>
+                </div>
+                @else
                 <div x-show="showUpdateCard" x-cloak class="mt-2 flex flex-wrap items-end gap-2">
                     <input x-ref="cardNumber" type="text" placeholder="Card number" inputmode="numeric" maxlength="16"
                         x-on:input="$el.value = $el.value.replace(/[^0-9]/g, '').slice(0, 16)"
@@ -4745,6 +5067,7 @@ $progressPct = match (true) {
                         Save Card
                     </button>
                 </div>
+                @endif
                 @error('cardNumber') <p class="mt-1 text-xs text-red-600">{{ $message }}</p> @enderror
                 @error('cardExpiry') <p class="mt-1 text-xs text-red-600">{{ $message }}</p> @enderror
                 @error('cardCvc') <p class="mt-1 text-xs text-red-600">{{ $message }}</p> @enderror
@@ -4771,434 +5094,8 @@ $progressPct = match (true) {
         </div>
         @endif
 
-        {{-- What's next --}}
-        @if($dashOrder)
-        @php
-        $nextStepsIsPro = (bool) $dashOrder->package?->includesWorkflowQuestionnaire();
-        $nextStepsApprovedAt = $dashOrder->intakeSubmission?->reviewed_at ?? now();
-        $nextReviewDate = $nextStepsApprovedAt->copy()->addYear();
-        while ($nextReviewDate->isWeekend()) {
-        $nextReviewDate->addDay();
-        }
-
-        $nextSteps = [
-        ['key' => 'dl', 'title' => 'Download your documents', 'desc' => 'Save a copy of each manual for your records.',
-        'action' => 'Download all'],
-        ['key' => 'share', 'title' => 'Share the policies with your staff', 'desc' => 'We\'ve drafted a short email you
-        can paste and send to everyone.', 'action' => 'Copy email'],
-        ['key' => 'sign', 'title' => 'Collect staff sign-offs', 'desc' => 'Each staff member confirms they\'ve read and
-        understood the policies.', 'action' => 'Download sign-off form'],
-        ['key' => 'train', 'title' => 'Assign HIPAA and compliance training', 'desc' => $nextStepsIsPro ? 'Enroll every
-        staff member in the Empower training platform.' : 'Take every staff member through your reviewed training
-        materials.', 'action' => $nextStepsIsPro ? 'Open training' : 'Download training checklist'],
-        ['key' => 'review', 'title' => 'Schedule your annual policy review', 'desc' => "Put
-        {$nextReviewDate->format('D, M j')}, {$nextReviewDate->year} on your calendar to review and update your
-        program.", 'action' => 'Add to calendar'],
-        ];
-
-        $nextStepsDone = $this->practice?->dashboard_next_steps ?? [];
-        $nextStepsDoneCount = collect($nextSteps)->pluck('key')->filter(fn($k) => in_array($k, $nextStepsDone,
-        true))->count();
-        $nextStepsAllDone = $nextStepsDoneCount === count($nextSteps);
-
-        $nextStepsPracticeName = $this->practice?->name ?: 'our practice';
-        $nextStepsDocLabels = $this->expectedDocuments->pluck('type')->unique()->map(fn($t) => $t->label());
-        $nextStepsReadyUrls = $this->expectedDocuments
-        ->filter(fn($row) => $row['document']?->isReady())
-        ->map(fn($row) => route('documents.download', $row['document']))
-        ->values();
-
-        $nextStepsContactName = $this->practice?->compliance_officer_name ?: auth()->user()->name;
-        $nextStepsContactEmail = $this->practice?->compliance_officer_email ?: auth()->user()->email;
-        $nextStepsShareBy = now()->addDays(14);
-        $nextStepsShareEmail = "Subject: Our updated compliance and HIPAA policies\n\nHi
-        team,\n\n{$nextStepsPracticeName}
-        has updated its compliance program with Empower. Please read the attached documents:\n"
-        .$nextStepsDocLabels->map(fn($d) => "- {$d}")->implode("\n")
-        ."\n\nBy {$nextStepsShareBy->format('D, M j')}, please sign and return the acknowledgment form to confirm
-        you've read them.\n\nQuestions? Contact {$nextStepsContactName}".($nextStepsContactEmail ?
-        " ({$nextStepsContactEmail})" : '').".\n\nThank you,\n".auth()->user()->name;
-
-        $nextStepsSignOffDocs = $nextStepsDocLabels->reject(fn($d) => str_contains(strtolower($d), 'report'));
-        $nextStepsHasHotline = (bool) ($this->practice?->compliance_hotline_number ||
-        $this->practice?->uses_ehcp_hotline);
-        $nextStepsSignOffText = "POLICY ACKNOWLEDGMENT — {$nextStepsPracticeName}\n\nI confirm that I have received,
-        read and understood:\n"
-        .$nextStepsSignOffDocs->map(fn($d) => " [ ] {$d}")->implode("\n")
-        ."\n\nI agree to follow these policies and to report compliance concerns to
-        {$nextStepsContactName}".($nextStepsHasHotline ? ' or through the compliance hotline' : '').".\n\nName:
-        ______________________ Title: ______________________\n\nSignature: __________________ Date:
-        _______________\n";
-
-        $nextStepsTrainingText = "STAFF TRAINING CHECKLIST — {$nextStepsPracticeName}\n\nFor each staff member, record
-        the date they completed:\n [ ] HIPAA Privacy training\n [ ] HIPAA Security training\n [ ] Compliance & Ethics
-        program overview\n [ ] How to report a concern (hotline)\n\nRepeat at least once a year and when policies
-        change.\n";
-
-        $nextStepsIcsEnd = $nextReviewDate->copy()->addDay();
-        $nextStepsIcsText = implode("\r\n", [
-        'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Empower//Compliance//EN', 'BEGIN:VEVENT',
-        'UID:'.(string) \Illuminate\Support\Str::ulid().'@empower',
-        'DTSTAMP:'.now()->format('Ymd\THis\Z'),
-        'DTSTART;VALUE=DATE:'.$nextReviewDate->format('Ymd'),
-        'DTEND;VALUE=DATE:'.$nextStepsIcsEnd->format('Ymd'),
-        'SUMMARY:Annual compliance policy review — '.$nextStepsPracticeName,
-        'DESCRIPTION:Review and update your Compliance & Ethics\, HIPAA Privacy and HIPAA Security documents with
-        Empower.',
-        'END:VEVENT', 'END:VCALENDAR',
-        ]);
-        @endphp
-        <div class="bg-white border border-[#dbe4ee] rounded-[1.25rem] shadow-[0_18px_50px_rgba(10,32,55,0.08)] p-5">
-            <div class="flex justify-between items-start gap-3">
-                <div>
-                    <h3 class="text-base font-bold text-[#12304f] mb-0.5">What's next</h3>
-                    <p class="text-xs text-[#5d6e7f]">Put your new compliance program to work.</p>
-                </div>
-                <span
-                    class="inline-flex items-center rounded-full bg-[#e6f6ef] px-2.5 py-1 text-xs font-bold text-[#1f9d6b] whitespace-nowrap">{{
-                    $nextStepsDoneCount }} of {{ count($nextSteps) }} done</span>
-            </div>
-
-            <div class="h-1.5 rounded-full bg-[#e3eef6] mt-3 mb-1.5 overflow-hidden">
-                <div class="h-full rounded-full bg-[#1f9d6b] transition-all duration-500"
-                    style="width: {{ $nextStepsDoneCount / count($nextSteps) * 100 }}%"></div>
-            </div>
-
-            @if($nextStepsAllDone)
-            <p class="flex items-center gap-2 text-sm text-[#135f41] mt-2.5">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" class="text-[#1f9d6b] flex-shrink-0">
-                    <path d="M5 13l4 4 10-10" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"
-                        stroke-linejoin="round" />
-                </svg>
-                You're all set for this year. We'll remind you before your annual review.
-            </p>
-            @else
-            <ul class="divide-y divide-[#eef2f6]">
-                @foreach($nextSteps as $step)
-                @php $nextStepDone = in_array($step['key'], $nextStepsDone, true); @endphp
-                <li class="flex items-center gap-3 py-3">
-                    <button type="button" wire:click="toggleNextStep('{{ $step['key'] }}')"
-                        wire:target="toggleNextStep('{{ $step['key'] }}')"
-                        aria-pressed="{{ $nextStepDone ? 'true' : 'false' }}"
-                        aria-label="{{ $nextStepDone ? 'Mark as not done' : 'Mark as done' }}: {{ $step['title'] }}"
-                        class="h-6 w-6 flex-shrink-0 rounded-full border-2 flex items-center justify-center transition-colors
-                            {{ $nextStepDone ? 'bg-[#1f9d6b] border-[#1f9d6b] text-white' : 'border-[#cfdbe6] text-transparent hover:border-[#1f9d6b]' }}">
-                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none">
-                            <path d="M5 13l4 4 10-10" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"
-                                stroke-linejoin="round" />
-                        </svg>
-                    </button>
-                    <div class="flex-1 min-w-0">
-                        <span
-                            class="block text-sm font-bold {{ $nextStepDone ? 'text-[#5d6e7f] line-through decoration-[#9fb3c4]' : 'text-[#173045]' }}">{{
-                            $step['title'] }}</span>
-                        <span class="block text-xs text-[#5d6e7f] mt-0.5">{{ $step['desc'] }}</span>
-                    </div>
-
-                    @if($step['key'] === 'dl')
-                    <button type="button" x-data="{ urls: @js($nextStepsReadyUrls) }"
-                        x-on:click="urls.forEach(u => window.open(u, '_blank')); $wire.markNextStepDone('dl')"
-                        class="flex-shrink-0 rounded border border-[#dbe4ee] px-3.5 py-1.5 text-xs font-bold text-[#173045] hover:bg-[#f4f7fb] transition-colors">Download
-                        all</button>
-                    @elseif($step['key'] === 'share')
-                    <button type="button"
-                        x-on:click="navigator.clipboard.writeText(@js($nextStepsShareEmail)); $dispatch('toast', { message: 'Email copied. Paste it into a new message to your staff.', type: 'success' }); $wire.markNextStepDone('share')"
-                        class="flex-shrink-0 rounded border border-[#dbe4ee] px-3.5 py-1.5 text-xs font-bold text-[#173045] hover:bg-[#f4f7fb] transition-colors">Copy
-                        email</button>
-                    @elseif($step['key'] === 'sign')
-                    <button type="button"
-                        x-on:click="window.empowerDownloadText(@js(\Illuminate\Support\Str::slug($nextStepsPracticeName.' policy acknowledgment form').'.txt'), @js($nextStepsSignOffText)); $wire.markNextStepDone('sign')"
-                        class="flex-shrink-0 rounded border border-[#dbe4ee] px-3.5 py-1.5 text-xs font-bold text-[#173045] hover:bg-[#f4f7fb] transition-colors">Download
-                        sign-off form</button>
-                    @elseif($step['key'] === 'train')
-                    <button type="button" @if($nextStepsIsPro)
-                        x-on:click="$dispatch('toast', { message: 'In the live portal this opens the Empower training platform.', type: 'success' }); $wire.markNextStepDone('train')"
-                        @else
-                        x-on:click="window.empowerDownloadText(@js(\Illuminate\Support\Str::slug($nextStepsPracticeName.' training checklist').'.txt'), @js($nextStepsTrainingText)); $wire.markNextStepDone('train')"
-                        @endif
-                        class="flex-shrink-0 rounded border border-[#dbe4ee] px-3.5 py-1.5 text-xs font-bold text-[#173045] hover:bg-[#f4f7fb] transition-colors">{{
-                        $step['action'] }}</button>
-                    @elseif($step['key'] === 'review')
-                    <button type="button"
-                        x-on:click="window.empowerDownloadText('Annual_compliance_review.ics', @js($nextStepsIcsText), 'text/calendar'); $wire.markNextStepDone('review')"
-                        class="flex-shrink-0 rounded border border-[#dbe4ee] px-3.5 py-1.5 text-xs font-bold text-[#173045] hover:bg-[#f4f7fb] transition-colors">Add
-                        to calendar</button>
-                    @endif
-                </li>
-                @endforeach
-            </ul>
-            @endif
-        </div>
-        @endif
-
-        {{-- Tabs --}}
-        <div
-            class="bg-white border border-[#dbe4ee] rounded-[1.25rem] shadow-[0_18px_50px_rgba(10,32,55,0.08)] overflow-hidden">
-            <div class="flex gap-1 border-b border-[#eef2f6] px-2">
-                @foreach(['documents' => 'Documents', 'payments' => 'Payments', 'profile' => 'Practice Profile',
-                'history' => 'History'] as $tabKey => $tabLabel)
-                <button wire:click="$set('dashboardTab', '{{ $tabKey }}')"
-                    wire:target="$set('dashboardTab', '{{ $tabKey }}')" wire:loading.attr="disabled"
-                    wire:target="$set('dashboardTab', '{{ $tabKey }}')"
-                    class="px-4 py-3 text-sm font-semibold border-b-2 -mb-px transition-colors {{ $dashboardTab === $tabKey ? 'border-[#12304f] text-[#12304f]' : 'border-transparent text-[#5d6e7f] hover:text-[#12304f]' }}">
-                    <span wire:loading.remove wire:target="$set('dashboardTab', '{{ $tabKey }}')">{{ $tabLabel }}</span>
-                    <span wire:loading wire:target="$set('dashboardTab', '{{ $tabKey }}')">
-                        <x-spinner class="h-3.5 w-3.5" />
-                    </span>
-                </button>
-                @endforeach
-            </div>
-
-            <div class="p-5 space-y-5">
-                @if($dashboardTab === 'documents')
-                @if($this->userOrders->count() > 1)
-                <div class="flex flex-wrap gap-2">
-                    @foreach($this->userOrders as $order)
-                    <button type="button" wire:click="switchOrder({{ $order->id }})"
-                        wire:target="switchOrder({{ $order->id }})" wire:loading.attr="disabled"
-                        wire:target="switchOrder({{ $order->id }})"
-                        class="inline-flex items-center gap-1 rounded-full px-3.5 py-1.5 text-xs font-bold transition-colors {{ $this->dashboardOrderId === $order->id ? 'bg-navy text-white' : 'bg-white border border-empower-border text-empower-muted hover:border-navy/40' }}">
-                        <span wire:loading.remove wire:target="switchOrder({{ $order->id }})">{{ $order->package?->name
-                            }}</span>
-                        <span wire:loading wire:target="switchOrder({{ $order->id }})">
-                            <x-spinner class="h-3 w-3" />
-                        </span>
-                    </button>
-                    @endforeach
-                </div>
-                @endif
-
-                <div>
-                    <div class="divide-y divide-[#eef2f6] border border-[#eef2f6] rounded-xl">
-                        @foreach($this->expectedDocuments as $row)
-                        @php
-                        $type = $row['type'];
-                        $location = $row['location'];
-                        $doc = $row['document'];
-                        $sourceUpload = $row['sourceUpload'] ?? null;
-                        $title = ($sourceUpload &&
-                        isset(self::POLISHED_UPLOAD_DOCUMENT_TITLES[$sourceUpload->document_category]))
-                        ? self::POLISHED_UPLOAD_DOCUMENT_TITLES[$sourceUpload->document_category]
-                        : $type->label().($location ? ' — '.$location->name : '').($sourceUpload ? ' —
-                        '.$sourceUpload->original_filename : '');
-                        [$badgeClass, $badgeLabel] = match(true) {
-                        // Uploaded by Empower's team rather than generated: never "Generating" or "Failed".
-                        ! $doc && $type->isManualUploadOnly() => ['bg-[#edf2f7] text-[#5d6e7f]', 'In Review'],
-                        ! $doc => ['bg-[#fff3cd] text-[#9a6700]', 'Generating'],
-                        (bool) $doc->is_stale => ['bg-[#fde2e2] text-[#a53b3b]', 'Outdated'],
-                        $doc->isReady() => ['bg-[#d7f3ea] text-[#117a51]', 'Current'],
-                        $doc->wasRevoked() => ['bg-[#fde8cc] text-[#9a5b0f]', 'Updated'],
-                        $type->isManualUploadOnly() => ['bg-[#edf2f7] text-[#5d6e7f]', 'In Review'],
-                        $doc->status === DocumentStatus::Failed => ['bg-[#fde2e2] text-[#a53b3b]', 'Failed'],
-                        $doc->status === DocumentStatus::Completed => ['bg-[#edf2f7] text-[#5d6e7f]', 'Pending Review'],
-                        default => ['bg-[#fff3cd] text-[#9a6700]', 'Generating'],
-                        };
-                        @endphp
-                        <div class="flex items-center gap-3 px-4 py-3">
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
-                                class="text-[#1a7aad] flex-shrink-0">
-                                <path d="M6 2h9l5 5v15H6V2z" stroke="currentColor" stroke-width="1.6"
-                                    stroke-linejoin="round" />
-                                <path d="M15 2v5h5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
-                            </svg>
-                            <div class="flex-1 min-w-0">
-                                <div class="flex flex-wrap items-center gap-2">
-                                    <p class="text-sm font-semibold text-[#173045] truncate">{{ $title }}</p>
-                                    <span
-                                        class="inline-flex items-center px-2 py-0.5 rounded-full text-[0.6rem] font-extrabold uppercase tracking-wider {{ $badgeClass }}">{{
-                                        $badgeLabel }}</span>
-                                </div>
-                                @if($doc?->generated_at)
-                                <p class="text-xs text-[#5d6e7f]">
-                                    {{ $doc->is_stale ? 'Last generated' : 'Generated' }} {{
-                                    $doc->generated_at->format('M j, Y')
-                                    }}{{ $doc->is_stale ? ' — details changed since.' : ($doc->wasRevoked() ? ' — pulled
-                                    back for
-                                    changes, check back soon.' : '') }}
-                                </p>
-                                @else
-                                <p class="text-xs text-[#5d6e7f]">We'll notify you once this is ready.</p>
-                                @endif
-                            </div>
-                            <div class="flex gap-2 flex-shrink-0">
-                                @if($doc?->is_stale)
-                                <button wire:click="regenerateDocument({{ $doc->id }})"
-                                    wire:confirm="Regenerate this document with your latest details?"
-                                    wire:target="regenerateDocument({{ $doc->id }})" wire:loading.attr="disabled"
-                                    wire:target="regenerateDocument({{ $doc->id }})"
-                                    class="text-xs font-bold rounded bg-[#12304f] text-white px-3 py-1.5 hover:bg-[#0a2037] transition-colors">
-                                    <span wire:loading.remove
-                                        wire:target="regenerateDocument({{ $doc->id }})">Regenerate</span>
-                                    <span wire:loading.inline-flex wire:target="regenerateDocument({{ $doc->id }})"
-                                        class="inline-flex items-center gap-1.5">
-                                        <x-spinner class="h-3.5 w-3.5" /> Regenerating…
-                                    </span>
-                                </button>
-                                @elseif($doc?->isReady() && $doc->delivery_source ===
-                                \App\Enums\DocumentDeliverySource::Custom)
-                                <a href="{{ route('documents.download', $doc) }}"
-                                    class="text-xs font-bold rounded border border-[#dbe4ee] text-[#173045] px-3 py-1.5 hover:bg-[#f4f7fb] transition-colors">
-                                    Download
-                                </a>
-                                @elseif($doc?->isReady() && $doc->pdf_storage_path)
-                                <a href="{{ route('documents.download', $doc) }}"
-                                    class="text-xs font-bold rounded border border-[#dbe4ee] text-[#173045] px-3 py-1.5 hover:bg-[#f4f7fb] transition-colors">
-                                    Download
-                                </a>
-                                @elseif($doc?->isReady() && $doc->docx_storage_path)
-                                <a href="{{ route('documents.download', $doc) }}?format=docx"
-                                    class="text-xs font-bold rounded border border-[#dbe4ee] text-[#173045] px-3 py-1.5 hover:bg-[#f4f7fb] transition-colors">
-                                    Download
-                                </a>
-                                @endif
-                            </div>
-                        </div>
-                        @endforeach
-
-                        @if($this->currentOrder?->intakeSubmission?->status === IntakeSubmissionStatus::Approved)
-                        <div class="flex items-center gap-3 px-4 py-3">
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
-                                class="text-[#1a7aad] flex-shrink-0">
-                                <path d="M6 2h9l5 5v15H6V2z" stroke="currentColor" stroke-width="1.6"
-                                    stroke-linejoin="round" />
-                                <path d="M15 2v5h5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
-                            </svg>
-                            <p class="flex-1 text-sm font-semibold text-[#173045]">Compliance Hotline Poster</p>
-                            <a href="{{ asset('compliance%20hotline%20poster_empower.pdf') }}"
-                                download="compliance-hotline-poster.pdf"
-                                class="inline-flex items-center gap-2 flex-shrink-0 rounded-lg border border-[#dbe4ee] bg-white px-3 py-1.5 text-xs font-bold text-[#173045] hover:bg-[#f4f7fb] transition-colors">
-                                <svg class="h-4 w-4 text-red-600" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                                    <path d="M6 2h9l5 5v15H6V2Z" stroke="currentColor" stroke-width="1.6"
-                                        stroke-linejoin="round" />
-                                    <path d="M15 2v5h5" stroke="currentColor" stroke-width="1.6"
-                                        stroke-linejoin="round" />
-                                    <path d="M8 16h8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
-                                    <path d="M8 18h6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
-                                </svg>
-                                Download PDF
-                            </a>
-                        </div>
-                        @endif
-
-                        @if($this->primarySubmission)
-                        <div class="flex items-center gap-3 px-4 py-3">
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
-                                class="text-[#8592a1] flex-shrink-0">
-                                <path d="M6 2h9l5 5v15H6V2z" stroke="currentColor" stroke-width="1.6"
-                                    stroke-linejoin="round" />
-                                <path d="M15 2v5h5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
-                            </svg>
-                            <p class="flex-1 text-sm font-semibold text-[#173045]">Your intake answers</p>
-                            <a href="{{ route('intake-submissions.answers', $this->primarySubmission) }}"
-                                class="text-xs font-bold rounded border border-[#dbe4ee] text-[#173045] px-3 py-1.5 hover:bg-[#f4f7fb] transition-colors flex-shrink-0">Download</a>
-                        </div>
-                        @endif
-                    </div>
-
-                    <p class="text-xs text-[#5d6e7f] mt-2">For any queries, <a
-                            href="{{ route('contact', ['package' => $this->currentOrder?->package?->slug]) }}"
-                            wire:navigate class="font-semibold text-[#1a7aad] hover:underline">contact us</a>.</p>
-                </div>
-                @elseif($dashboardTab === 'payments')
-                <div>
-                    <div class="divide-y divide-[#eef2f6] border border-[#eef2f6] rounded-xl">
-                        @forelse($this->userOrders as $order)
-                        @php $amountPaid = (float) $order->amount_paid; @endphp
-                        <div class="flex items-center justify-between gap-3 px-4 py-3">
-                            <p class="text-sm font-semibold text-[#173045]">
-                                {{ $order->paid_at?->format('M j, Y') }} &middot; Initial payment{{
-                                $order->card_last_four ? " (card ending {$order->card_last_four})" : '' }}
-                            </p>
-                            <div class="flex items-center gap-2 flex-shrink-0">
-                                <span class="text-sm font-semibold text-[#173045]">${{ number_format($amountPaid,
-                                    $amountPaid == floor($amountPaid) ? 0 : 2) }}</span>
-                                <span
-                                    class="inline-flex items-center px-2 py-0.5 rounded-full text-[0.6rem] font-extrabold uppercase tracking-wider bg-[#d7f3ea] text-[#117a51]">Paid</span>
-                                <a href="{{ route('orders.receipt', $order) }}" target="_blank"
-                                    class="text-xs font-bold text-[#1a7aad] hover:underline">View Receipt</a>
-                            </div>
-                        </div>
-                        @if($order->next_bill_date && $order->payment_status === PaymentStatus::Paid)
-                        @php $nextAmount = (float) ($order->original_price ?? $order->amount_paid); @endphp
-                        <div class="flex items-center justify-between gap-3 px-4 py-3">
-                            <p class="text-sm font-semibold text-[#173045]">
-                                {{ $order->next_bill_date->format('M j, Y') }} &middot; Next {{
-                                $order->billing_cycle?->period() ?? 'monthly' }} charge
-                            </p>
-                            <div class="flex items-center gap-2 flex-shrink-0">
-                                <span class="text-sm font-semibold text-[#173045]">${{ number_format($nextAmount,
-                                    $nextAmount == floor($nextAmount) ? 0 : 2) }}</span>
-                                <span
-                                    class="inline-flex items-center px-2 py-0.5 rounded-full text-[0.6rem] font-extrabold uppercase tracking-wider bg-[#edf2f7] text-[#5d6e7f]">Scheduled</span>
-                            </div>
-                        </div>
-                        @endif
-                        @empty
-                        <p class="text-sm text-[#5d6e7f] italic px-4 py-3">No purchases yet.</p>
-                        @endforelse
-                    </div>
-
-                    <p class="text-xs text-[#5d6e7f] mt-3">Want another compliance package for this practice? <a
-                            href="{{ route('home') }}#pricing" class="font-semibold text-[#1a7aad] hover:underline">View
-                            all packages &rarr;</a></p>
-                </div>
-                @elseif($dashboardTab === 'profile')
-                <div>
-                    <div class="divide-y divide-[#eef2f6] border border-[#eef2f6] rounded-xl">
-                        <div class="flex items-center justify-between gap-3 px-4 py-3">
-                            <span class="text-sm text-[#5d6e7f]">Practice</span>
-                            <span class="text-sm font-semibold text-[#173045] text-right">{{ $this->practice?->name ?:
-                                '—' }}</span>
-                        </div>
-                        <div class="flex items-center justify-between gap-3 px-4 py-3">
-                            <span class="text-sm text-[#5d6e7f]">Specialty</span>
-                            <span class="text-sm font-semibold text-[#173045] text-right">{{ $this->practice?->specialty
-                                ?: '—' }}</span>
-                        </div>
-                        <div class="flex items-center justify-between gap-3 px-4 py-3">
-                            <span class="text-sm text-[#5d6e7f]">Billable providers</span>
-                            <span class="text-sm font-semibold text-[#173045] text-right">{{
-                                $this->practice?->billable_providers_count ?? '—' }}</span>
-                        </div>
-                        <div class="flex items-center justify-between gap-3 px-4 py-3">
-                            <span class="text-sm text-[#5d6e7f]">Address</span>
-                            <span class="text-sm font-semibold text-[#173045] text-right">{{ $this->practice?->address
-                                ?: '—' }}</span>
-                        </div>
-                        <div class="flex items-center justify-between gap-3 px-4 py-3">
-                            <span class="text-sm text-[#5d6e7f]">Account</span>
-                            <span class="text-sm font-semibold text-[#173045] text-right">{{ auth()->user()->name }}
-                                &middot; {{ auth()->user()->email }}</span>
-                        </div>
-                    </div>
-                    <div class="flex justify-end mt-4">
-                        <button wire:click="editProfile" wire:target="editProfile" wire:loading.attr="disabled"
-                            class="inline-flex items-center gap-1 rounded bg-[#12304f] px-5 py-2 text-sm font-bold text-white hover:bg-[#0c233b] transition-colors">
-                            <span wire:loading.remove wire:target="editProfile">Edit intake answers</span>
-                            <span wire:loading.inline-flex wire:target="editProfile"
-                                class="inline-flex items-center gap-1.5">
-                                <x-spinner class="h-3.5 w-3.5" /> Loading…
-                            </span>
-                        </button>
-                    </div>
-                </div>
-                @else
-                <div>
-                    <div class="divide-y divide-[#eef2f6] border border-[#eef2f6] rounded-xl">
-                        @forelse($this->activityLog as $log)
-                        <div class="flex items-center justify-between gap-3 px-4 py-3">
-                            <p class="text-sm font-semibold text-[#173045]">{{ $log->description }}</p>
-                            <p class="text-xs text-[#5d6e7f] flex-shrink-0">{{ $log->created_at->format('M j, g:ia') }}
-                            </p>
-                        </div>
-                        @empty
-                        <p class="text-sm text-[#5d6e7f] italic px-4 py-3">No activity yet.</p>
-                        @endforelse
-                    </div>
-                </div>
-                @endif
-            </div>
-        </div>
+        {{-- My Account is the dashboard: the same sections and side menu, documents and plan included. --}}
+        @include('account._body', ['embedded' => true])
 
         {{-- No "Back to Review": once approved the intake steps are closed. --}}
     </div>

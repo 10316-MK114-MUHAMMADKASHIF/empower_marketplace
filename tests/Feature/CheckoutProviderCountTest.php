@@ -42,16 +42,21 @@ class CheckoutProviderCountTest extends TestCase
             ->assertSet('billableProviders', 5);
     }
 
-    public function test_the_practices_saved_provider_count_still_wins(): void
+    public function test_the_practices_saved_provider_count_still_wins_and_is_read_only_for_a_partner_practice(): void
     {
         Package::factory()->create(['slug' => 'advanced', 'is_active' => true]);
         $user = User::factory()->create();
-        Practice::factory()->create(['user_id' => $user->id, 'source_system' => 'talkehr', 'billable_providers_count' => 3]);
+        Practice::factory()->create(['user_id' => $user->id, 'source_system' => 'talkehr', 'billable_providers_count' => 15]);
         session(['intended_billable_providers' => 5]);
 
         Livewire::actingAs($user)
             ->withQueryParams(['package' => 'advanced'])
             ->test('portal')
-            ->assertSet('billableProviders', 3);
+            ->assertSet('billableProviders', 15)
+            // A partner practice's saved count cannot be changed here.
+            ->call('decrementProviders')
+            ->assertSet('billableProviders', 15)
+            ->call('incrementProviders')
+            ->assertSet('billableProviders', 15);
     }
 }

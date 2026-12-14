@@ -2,12 +2,17 @@
 
 namespace Tests\Feature;
 
+use App\Enums\LmsRole;
 use App\Enums\OrderStatus;
 use App\Enums\PaymentStatus;
 use App\Enums\UserRole;
+use App\Models\LmsMembership;
+use App\Models\LmsPractice;
 use App\Models\Order;
 use App\Models\Package;
+use App\Models\Practice;
 use App\Models\User;
+use App\Services\LmsBrowserSession;
 use App\Services\OidcTokenIssuer;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Livewire\Livewire;
@@ -56,11 +61,19 @@ class OidcTest extends TestCase
         parent::tearDown();
     }
 
-    private function clientWith(string $slug, PaymentStatus $payment = PaymentStatus::Paid, OrderStatus $status = OrderStatus::Paid): User
+    /** A client with an order for $slug. $setUp: they already picked their role on the LMS role
+     *  screen, so sign-in goes straight through (LMS practice onboarding). */
+    private function clientWith(string $slug, PaymentStatus $payment = PaymentStatus::Paid, OrderStatus $status = OrderStatus::Paid, bool $setUp = true): User
     {
         $user = User::factory()->create(['name' => 'Jane Q Provider', 'email' => 'Jane'.uniqid().'@Practice.com']);
+        $practice = Practice::factory()->create(['user_id' => $user->id]);
         $package = Package::where('slug', $slug)->first() ?? Package::factory()->create(['slug' => $slug, 'is_active' => true]);
         Order::factory()->create(['user_id' => $user->id, 'package_id' => $package->id, 'payment_status' => $payment, 'status' => $status]);
+
+        if ($setUp) {
+            $lmsPractice = LmsPractice::create(['source' => 'marketplace', 'external_practice_id' => (string) $practice->id, 'company_code' => 'MP-'.$practice->id, 'name' => 'Practice']);
+            LmsMembership::create(['user_id' => $user->id, 'lms_practice_id' => $lmsPractice->id, 'role' => LmsRole::Provider, 'joined_at' => now()]);
+        }
 
         return $user;
     }
@@ -143,11 +156,82 @@ class OidcTest extends TestCase
             ->assertRedirect($resumeUrl);
     }
 
+    public function test_an_old_abandoned_lms_sign_in_does_not_send_a_later_marketplace_sign_in_to_the_lms(): void
+    {
+        $this->get($this->authorizeUrl())->assertRedirect(route('login'));
+        $this->travel(16)->minutes();
+
+        $user = $this->clientWith('professional');
+        $user->update(['password' => 'secret-password']);
+
+        $redirect = Livewire::test('auth.login-form')
+            ->set('email', $user->email)
+            ->set('password', 'secret-password')
+            ->call('login')
+            ->effects['redirect'] ?? null;
+
+        $this->assertNotNull($redirect);
+        $this->assertStringStartsNotWith(route('oidc.authorize'), $redirect);
+        $this->assertNull(session('oidc_authorize_url'));
+    }
+
     public function test_a_client_without_an_lms_package_is_sent_to_the_packages(): void
     {
         $this->actingAs($this->clientWith('essential'))
             ->get($this->authorizeUrl())
             ->assertRedirect(route('home').'#pricing');
+    }
+
+    /** Checkout creates the account and the order in one request: the fresh user must already count as active. */
+    public function test_a_user_created_at_checkout_has_lms_access_in_the_same_request(): void
+    {
+        $user = User::create(['name' => 'New Client', 'email' => 'fresh@example.com', 'password' => 'secret-pass-1', 'role' => UserRole::Client]);
+        Practice::create(['user_id' => $user->id, 'name' => '']);
+        $package = Package::where('slug', 'professional')->first() ?? Package::factory()->create(['slug' => 'professional', 'is_active' => true]);
+        Order::factory()->create(['user_id' => $user->id, 'package_id' => $package->id, 'payment_status' => PaymentStatus::Paid, 'status' => OrderStatus::Paid]);
+
+        $this->assertTrue($user->hasLmsAccess());
+    }
+
+    /** A new Marketplace sign-up that never completed payment has no order: every LMS entry point is closed. */
+    public function test_a_signed_up_client_with_no_payment_cannot_reach_the_lms(): void
+    {
+        $user = User::factory()->create();
+        Practice::factory()->create(['user_id' => $user->id]);
+
+        $this->assertFalse($user->hasLmsAccess());
+
+        $this->actingAs($user)->withoutVite()->get(route('account'))
+            ->assertSee('data-lms-button-locked', false)
+            ->assertDontSee('href="'.route('lms.launch').'"', false);
+        $this->get(route('lms.launch'))->assertRedirect(route('home').'#pricing');
+        $this->get($this->authorizeUrl())->assertRedirect(route('home').'#pricing');
+        $this->assertStringContainsString('error=login_required', $this->get($this->authorizeUrl(['prompt' => 'none']))->headers->get('Location'));
+        Livewire::test('lms.onboarding')->assertRedirect(route('home').'#pricing');
+    }
+
+    /** Someone opens the LMS directly: it asks silently (prompt=none) whether they're signed in here. */
+    public function test_silent_sign_in_signs_a_marketplace_user_straight_in(): void
+    {
+        $location = $this->actingAs($this->clientWith('professional'))
+            ->get($this->authorizeUrl(['prompt' => 'none']))
+            ->headers->get('Location');
+
+        $this->assertStringStartsWith(self::REDIRECT.'?code=', $location);
+        $this->assertStringContainsString('state=xyz', $location);
+    }
+
+    public function test_silent_sign_in_sends_everyone_else_back_to_the_lms_login_form(): void
+    {
+        $loginRequired = self::REDIRECT.'?error=login_required&state=xyz';
+
+        // Not signed in to Marketplace.
+        $this->get($this->authorizeUrl(['prompt' => 'none']))->assertRedirect($loginRequired);
+        $this->assertNull(session('oidc_authorize_url'), 'No Marketplace login page.');
+
+        // Signed in, but without LMS access here (Essential, an Empower admin).
+        $this->actingAs($this->clientWith('essential'))->get($this->authorizeUrl(['prompt' => 'none']))->assertRedirect($loginRequired);
+        $this->actingAs(User::factory()->create(['role' => UserRole::Admin]))->get($this->authorizeUrl(['prompt' => 'none']))->assertRedirect($loginRequired);
     }
 
     public function test_full_code_flow_issues_a_signed_id_token_keyed_on_the_marketplace_id(): void
@@ -278,13 +362,92 @@ class OidcTest extends TestCase
         $this->assertSame('Buy a package to unlock training.', session('toast'));
     }
 
-    public function test_marketplace_logout_also_ends_the_lms_session(): void
+    public function test_before_picking_a_role_go_to_lms_opens_the_role_screen(): void
     {
-        $this->actingAs($this->clientWith('professional'))->post(route('logout'))
+        $this->actingAs($this->clientWith('professional', setUp: false))->get(route('lms.launch'))->assertRedirect(route('lms.setup'));
+    }
+
+    public function test_signing_in_from_the_lms_before_picking_a_role_goes_to_the_role_screen_and_resumes_after(): void
+    {
+        $user = $this->clientWith('professional', setUp: false);
+
+        $this->actingAs($user)->get($this->authorizeUrl())->assertRedirect(route('lms.setup'));
+        $this->assertStringStartsWith(route('oidc.authorize').'?', session('lms_setup_return_url'));
+        $this->assertStringContainsString('state=xyz', session('lms_setup_return_url'));
+    }
+
+    /** The LMS keeps session_state as the session's ID; its logout page only works when given it. */
+    private function signInToLms(User $user): array
+    {
+        $response = $this->actingAs($user)->get($this->authorizeUrl());
+        parse_str(parse_url($response->headers->get('Location'), PHP_URL_QUERY), $query);
+        $cookie = collect($response->headers->getCookies())->first(fn ($c) => $c->getName() === LmsBrowserSession::COOKIE);
+
+        return [$query, $cookie];
+    }
+
+    public function test_each_lms_sign_in_gets_a_session_id_remembered_in_the_browser(): void
+    {
+        $user = $this->clientWith('professional');
+
+        [$query, $cookie] = $this->signInToLms($user);
+
+        $this->assertLessThanOrEqual(36, strlen($query['session_state']), 'IOMAD keeps it in a 36-character column.');
+        $this->assertNotNull($cookie);
+        $this->assertTrue($cookie->isHttpOnly());
+    }
+
+    public function test_marketplace_logout_ends_the_lms_session_with_its_session_id(): void
+    {
+        $user = $this->clientWith('professional');
+        [$query] = $this->signInToLms($user);
+
+        $this->actingAs($user)
+            ->withCookie(LmsBrowserSession::COOKIE, json_encode(['user' => $user->id, 'sid' => $query['session_state']]))
+            ->post(route('logout'))
             ->assertOk()
-            ->assertSee('https://lms.test/auth/iomadoidc/logout.php', false);
+            ->assertSee('https://lms.test/auth/iomadoidc/logout.php?sid='.$query['session_state'], false)
+            ->assertCookieExpired(LmsBrowserSession::COOKIE);
 
         $this->assertGuest();
+    }
+
+    public function test_logout_without_an_lms_session_in_the_browser_just_goes_home(): void
+    {
+        $this->actingAs($this->clientWith('professional'))->post(route('logout'))->assertRedirect(route('home'));
+    }
+
+    /** v6 SR-07: someone else is still signed in to the LMS in this browser. */
+    public function test_go_to_lms_ends_another_persons_lms_session_first(): void
+    {
+        $previous = $this->clientWith('professional');
+        $next = $this->clientWith('advanced');
+
+        $this->actingAs($next)
+            ->withCookie(LmsBrowserSession::COOKIE, json_encode(['user' => $previous->id, 'sid' => 'their-session']))
+            ->get(route('lms.launch'))
+            ->assertOk()
+            ->assertSee('https://lms.test/auth/iomadoidc/logout.php?sid=their-session', false)
+            ->assertSee(trim(json_encode(config('oidc.moodle.launch_url')), '"'), false)
+            ->assertCookieExpired(LmsBrowserSession::COOKIE);
+    }
+
+    public function test_go_to_lms_goes_straight_in_when_the_lms_session_is_their_own(): void
+    {
+        $user = $this->clientWith('professional');
+
+        $this->actingAs($user)
+            ->withCookie(LmsBrowserSession::COOKIE, json_encode(['user' => $user->id, 'sid' => 'mine']))
+            ->get(route('lms.launch'))
+            ->assertRedirect(config('oidc.moodle.launch_url'));
+    }
+
+    public function test_logging_out_of_the_lms_forgets_its_session(): void
+    {
+        $this->actingAs($this->clientWith('professional'))
+            ->withCookie(LmsBrowserSession::COOKIE, json_encode(['user' => 1, 'sid' => 'x']))
+            ->get(route('oidc.logout'))
+            ->assertCookieExpired(LmsBrowserSession::COOKIE);
     }
 
     public function test_lms_logout_signs_out_of_marketplace_and_only_returns_to_the_lms(): void
@@ -296,6 +459,12 @@ class OidcTest extends TestCase
         $this->assertGuest();
 
         $this->actingAs($user)->get(route('oidc.logout', ['post_logout_redirect_uri' => 'https://lms.test.evil.com/']))
-            ->assertRedirect(route('home'));
+            ->assertRedirect(route('login'));
+    }
+
+    public function test_lms_logout_without_a_return_address_ends_on_the_marketplace_login(): void
+    {
+        $this->actingAs($this->clientWith('professional'))->get(route('oidc.logout'))->assertRedirect(route('login'));
+        $this->assertGuest();
     }
 }

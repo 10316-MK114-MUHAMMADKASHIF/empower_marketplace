@@ -1,6 +1,7 @@
 <?php
 
 use App\Enums\UserRole;
+use App\Http\Controllers\LmsAdminInviteController;
 use App\Http\Middleware\RequirePasswordChange;
 use App\Mail\WelcomeCredentialsMail;
 use App\Models\ActivityLog;
@@ -106,15 +107,44 @@ new class extends Component
      *
      *  @return array{0: string, 1: bool} [url, isPurchasing]
      */
+    /** A URL saved to resume after sign-in, if it was saved in the last 15 minutes; both keys are cleared. */
+    private function recentSessionUrl(string $key, string $timeKey): ?string
+    {
+        $url = session()->pull($key);
+        $savedAt = session()->pull($timeKey);
+
+        return is_string($url) && is_int($savedAt) && now()->timestamp - $savedAt <= 15 * 60 ? $url : null;
+    }
+
     private function destinationFor(User $user, bool $newClientToPricing = false): array
     {
         // Arrived from the Empower LMS (OpenID Connect sign-in): finish that handoff back to Moodle.
-        if ($oidcResume = session()->pull('oidc_authorize_url')) {
+        // Only if it started in the last 15 minutes: an old, abandoned one is ignored, so an
+        // ordinary Marketplace sign-in stays on Marketplace.
+        if ($oidcResume = $this->recentSessionUrl('oidc_authorize_url', 'oidc_authorize_at')) {
             return [$oidcResume, false];
+        }
+
+        // Arrived from the Empower LMS admin invite (v6 C4): finish becoming practice admin.
+        if ($lmsInvite = $this->recentSessionUrl(LmsAdminInviteController::SESSION_KEY, LmsAdminInviteController::SESSION_KEY.'_at')) {
+            return [$lmsInvite, false];
+        }
+
+        // Opened My Account while signed out: come back to it (Laravel stored the page the guest
+        // asked for). Only My Account, so no other stored URL can steer the sign-in.
+        $intended = session()->pull('url.intended');
+
+        if (is_string($intended) && parse_url($intended, PHP_URL_PATH) === '/account' && str_starts_with($intended, url('/'))) {
+            return [$intended, false];
         }
 
         if ($user->isAdmin()) {
             return [route('admin.dashboard'), false];
+        }
+
+        // A colleague joining a practice that is already set up has no package to choose: My Account.
+        if ($user->isPracticeMember()) {
+            return [route('account'), false];
         }
 
         if ($package = session('intended_package')) {
@@ -173,8 +203,8 @@ new class extends Component
         /** @var User $user */
         $user = Auth::getLastAttempted();
 
-        if (! $user->is_active) {
-            $this->failWith('email', 'This account has been deactivated.');
+        if (($blocked = $user->signInBlockMessage()) !== null) {
+            $this->failWith('email', $blocked);
 
             return;
         }
@@ -192,7 +222,7 @@ new class extends Component
      * Finishes any sign-in through this form, once the password (or partner sign-in) and, if it's
      * turned on, the two-step code have been checked.
      *
-     * @param  array{label: string, practice: array{id: string, name: ?string}|null}|null  $sso
+     * @param  array{label: string, practice: array{id: string, name: ?string}|null, admins?: array}|null  $sso
      */
     private function signIn(User $user, bool $remember, ?array $sso): void
     {
@@ -200,6 +230,10 @@ new class extends Component
         session()->regenerate();
 
         if ($sso) {
+            // The practice's admins on record: saved on its LMS practice when it is next used
+            // (LmsOnboarding::practiceFor()).
+            session(['sso_practice_admins' => $sso['admins'] ?? []]);
+
             if ($sso['practice']) {
                 session(['sso_active_practice' => $sso['practice']]);
 
@@ -375,10 +409,19 @@ new class extends Component
      */
     public function loginViaSso(EmpowerSsoApiClient $client): void
     {
+        $this->ssoUsername = trim($this->ssoUsername);
+
         try {
             $this->validate([
-                'ssoUsername' => $this->ssoProvider === 'carecloud' ? 'required|email' : 'required|string',
+                'ssoUsername' => $this->ssoProvider === 'carecloud'
+                    ? ['required', 'email:rfc,filter', 'regex:/^\S+$/', 'max:255']
+                    : ['required', 'string', 'max:100'],
                 'ssoPassword' => 'required|string',
+            ], [
+                'ssoUsername.required' => $this->ssoProvider === 'carecloud' ? 'Enter your email address.' : 'Enter your username.',
+                'ssoUsername.email' => 'Enter a valid email address with a domain extension, like name@example.com.',
+                'ssoUsername.regex' => 'An email address cannot contain spaces.',
+                'ssoPassword.required' => 'Enter your password.',
             ]);
         } catch (ValidationException $e) {
             $this->dispatch('toast', message: $this->ssoProvider === 'carecloud' ? 'Please enter your email and password.' : 'Please enter your username and password.', type: 'error');
@@ -525,22 +568,49 @@ new class extends Component
                 'is_active' => true,
                 'external_id' => $result->externalUserId,
                 'is_practice_admin' => $result->isPracticeAdmin,
+                'middle_name' => $result->middleName,
+                'npi' => $result->npi,
+                'title' => $result->title,
             ]);
 
-            Practice::create([
+            $practiceAttributes = [
                 'user_id' => $user->id,
                 'source_system' => $sourceSystem,
                 'external_practice_id' => $chosenId,
                 'phone' => $detailsAvailable ? $result->practicePhone : null,
+                'main_email' => $detailsAvailable && $sourceSystem === 'talkehr' ? $result->practiceEmail : null,
+                'partner_plan' => $detailsAvailable && $sourceSystem === 'talkehr' ? $result->practicePlanDescription : null,
                 'specialty' => Practice::normalizeSpecialty($result->specialization),
                 'account_status' => $detailsAvailable ? $result->accountStatus : null,
                 'subscription_account_id' => $detailsAvailable ? $result->subscriptionAccountId : null,
                 'preferred_billing_option' => $detailsAvailable ? $result->preferredBillingOption : null,
+                'fax' => $detailsAvailable ? $result->practiceFax : null,
+                'dba_name' => $detailsAvailable ? $result->practiceDba : null,
+                'practice_type' => $detailsAvailable ? $result->practiceType : null,
+                'npi_number' => $detailsAvailable ? $result->practiceGroupNpi : null,
+                'tax_id' => $detailsAvailable ? $result->practiceTaxId : null,
                 'name' => ($detailsAvailable ? $result->practiceName : $chosenName) ?? '',
                 'address' => $detailsAvailable
                     ? (collect([$result->practiceAddress, $result->practiceCity, $result->practiceState, $result->practiceZip])->filter()->implode(', ') ?: null)
                     : null,
-            ]);
+            ];
+            if ($detailsAvailable && $result->practiceBillableProviderCount !== null) {
+                $practiceAttributes['billable_providers_count'] = $result->practiceBillableProviderCount;
+            }
+            if ($detailsAvailable && $sourceSystem === 'cch') {
+                $practiceAttributes += [
+                    'be_id' => $result->beId,
+                    'be_parent_id' => $result->beParentId,
+                    'be_is_child' => $result->beIsChild,
+                    'be_has_child' => $result->beHasChild,
+                ];
+            }
+            if ($detailsAvailable) {
+                // The partner's billing address (CareCloud object or talkEHR text line) and talkEHR's provider code.
+                $practiceAttributes['billing_address'] = $result->practiceBillingAddress;
+                $practiceAttributes['provider_code'] = $result->practiceProviderCode;
+            }
+            Practice::create($practiceAttributes);
 
             try {
                 Mail::to($user->email)->queue(new WelcomeCredentialsMail($user, $generatedPassword));
@@ -550,9 +620,14 @@ new class extends Component
         }
 
         if ($user->wasRecentlyCreated === false) {
+            // The partner owns these profile details (My Account says to change them there), so the
+            // latest values replace ours each sign-in; a field the partner leaves empty keeps ours.
             $user->update(array_filter([
                 'external_id' => $result->externalUserId,
                 'is_practice_admin' => $result->isPracticeAdmin,
+                'middle_name' => $result->middleName,
+                'npi' => $result->npi,
+                'title' => $result->title,
             ], fn ($value) => $value !== null));
 
             // Link an existing practice to its partner record the first time we see it.
@@ -574,22 +649,44 @@ new class extends Component
             // Billing standing can change on the partner's side, so refresh it each time we have it.
             if ($practice && $detailsAvailable && ($practice->external_practice_id === null || $practice->external_practice_id === $chosenId)) {
                 $address = collect([$result->practiceAddress, $result->practiceCity, $result->practiceState, $result->practiceZip])->filter()->implode(', ');
+                $before = $practice->partnerFieldValues();
 
                 $practice->update(array_filter([
                     'account_status' => $result->accountStatus,
                     'subscription_account_id' => $result->subscriptionAccountId,
                     'preferred_billing_option' => $result->preferredBillingOption,
-                    // A practice first created without details (e.g. picked when it wasn't the
-                    // selected one) gets its phone and address the first time they come back.
-                    // Only fills blanks: never overwrites what's already saved.
-                    'phone' => blank($practice->phone) ? $result->practicePhone : null,
-                    'address' => blank($practice->address) && $address !== '' ? $address : null,
+                    // The partner owns these (talkEHR and CareCloud alike): its name and address replace
+                    // ours each sign-in, and changes are logged and flag the manuals (Practice::booted).
+                    'name' => filled($result->practiceName) ? $result->practiceName : null,
+                    'address' => $address !== '' ? $address : null,
+                    // Partner-owned practice details: refreshed each sign-in.
+                    'phone' => $sourceSystem === 'talkehr'
+                        ? $result->practicePhone
+                        : (blank($practice->phone) ? $result->practicePhone : null),
+                    'main_email' => $sourceSystem === 'talkehr' ? $result->practiceEmail : null,
+                    'partner_plan' => $sourceSystem === 'talkehr' ? $result->practicePlanDescription : null,
+                    'billable_providers_count' => $result->practiceBillableProviderCount,
+                    'practice_type' => $result->practiceType,
+                    'tax_id' => $result->practiceTaxId,
+                    'fax' => $result->practiceFax,
+                    // CareCloud business entity (null for talkEHR, so nothing changes there).
+                    'be_id' => $sourceSystem === 'cch' ? $result->beId : null,
+                    'be_parent_id' => $sourceSystem === 'cch' ? $result->beParentId : null,
+                    'be_is_child' => $sourceSystem === 'cch' ? $result->beIsChild : null,
+                    'be_has_child' => $sourceSystem === 'cch' ? $result->beHasChild : null,
+                    'billing_address' => $result->practiceBillingAddress,
+                    'provider_code' => $result->practiceProviderCode,
+                    // The client can also enter these in the intake wizard, so only fill blanks.
+                    'dba_name' => blank($practice->dba_name) ? $result->practiceDba : null,
+                    'npi_number' => blank($practice->npi_number) ? $result->practiceGroupNpi : null,
                 ], fn ($value) => $value !== null));
+
+                $practice->recordPartnerChanges($before, $sourceSystem === 'cch' ? 'CareCloud' : 'talkEHR');
             }
         }
 
-        if (! $user->is_active) {
-            $this->failWith('ssoPassword', 'This account has been deactivated.');
+        if (($blocked = $user->signInBlockMessage()) !== null) {
+            $this->failWith('ssoPassword', $blocked);
 
             return;
         }
@@ -597,6 +694,8 @@ new class extends Component
         $sso = [
             'label' => $this->ssoProviderLabel(),
             'practice' => $chosenId !== null ? ['id' => $chosenId, 'name' => $chosenName] : null,
+            // SR-10: the practice's admins on record, only when they belong to the picked practice.
+            'admins' => $detailsAvailable ? $result->practiceAdmins : [],
         ];
 
         // Two-step verification is part of signing in here too (the partner only checked its own

@@ -28,5 +28,28 @@ class EmpowerSsoLoginResult
         public readonly ?bool $accountStatus = null,
         public readonly ?string $subscriptionAccountId = null,
         public readonly ?string $preferredBillingOption = null,
+        public readonly ?string $middleName = null,
+        /** The user's own (individual) NPI: 10 digits, or null when the partner sent none or junk. */
+        public readonly ?string $npi = null,
+        /** The provider title from the partner's provider record, e.g. "MD". */
+        public readonly ?string $title = null,
+        public readonly ?string $practiceFax = null,
+        public readonly ?string $practiceDba = null,
+        public readonly ?string $practiceType = null,
+        /** The practice's Group NPI: 10 digits, or null. */
+        public readonly ?string $practiceGroupNpi = null,
+        public readonly ?string $practiceTaxId = null,
+        public readonly ?string $practiceEmail = null,
+        public readonly ?string $practicePlanDescription = null,
+        public readonly ?int $practiceBillableProviderCount = null,
+        /** CareCloud only: the practice's business entity (BE) ID, its parent entity (7 = CareCloud) and whether it is a child / has children. */
+        public readonly ?int $beId = null,
+        public readonly ?int $beParentId = null,
+        public readonly ?bool $beIsChild = null,
+        public readonly ?bool $beHasChild = null,
+        /** CareCloud only: the practice's billing address as {address1, city, state, zip}, or null when none was sent. */
+        public readonly ?array $practiceBillingAddress = null,
+        /** talkEHR only: the provider code from the sign-in response. */
+        public readonly ?string $practiceProviderCode = null,
     ) {}
 }

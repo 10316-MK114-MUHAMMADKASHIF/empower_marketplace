@@ -33,6 +33,18 @@
         <env name="MOODLE_TOKEN" value=""/>
         <env name="EMPOWER_SSO_CCH_LOGIN_URL" value=""/>
         <env name="EMPOWER_SSO_CCH_AES_KEY" value=""/>
+        <env name="EMPOWER_SSO_API_SECRET_KEY" value=""/>
+        <env name="EMPOWER_SSO_API_CLIENT_USERNAME" value=""/>
+        <env name="EMPOWER_SSO_API_CLIENT_PASSWORD" value=""/>
+        <!-- The older card form's charge gateway: a fixed test address, so payment tests don't
+             depend on what a developer's .env has (it's faked in every test). -->
+        <env name="CLOVER_MTBC_BASE_URL" value="https://clover-mtbc.test/api/Create_Charge"/>
+        <env name="CLOVER_PAY_API_BASE_URL" value=""/>
+        <env name="CLOVER_PAY_API_SECRET_KEY" value=""/>
+        <env name="CLOVER_PAY_API_USERNAME" value=""/>
+        <env name="CLOVER_PAY_API_PASSWORD" value=""/>
+        <env name="CLOVER_PUBLIC_KEY" value=""/>
+        <env name="CLOVER_MERCHANT_ID" value=""/>
         <env name="LOG_CHANNEL" value="null"/>
         <env name="MAIL_MAILER" value="array"/>
         <env name="QUEUE_CONNECTION" value="sync"/>

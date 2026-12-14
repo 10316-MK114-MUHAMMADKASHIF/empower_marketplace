@@ -8,10 +8,14 @@ use App\Http\Controllers\Auth\AuthController;
 use App\Http\Controllers\CareCloudMsaController;
 use App\Http\Controllers\DocumentDownloadController;
 use App\Http\Controllers\IntakeAnswersDownloadController;
+use App\Http\Controllers\LmsAdminInviteController;
 use App\Http\Controllers\OidcController;
 use App\Http\Controllers\PaymentReceiptController;
 use App\Http\Controllers\ReceiptController;
+use App\Http\Controllers\SignupReminderUnsubscribeController;
 use App\Http\Controllers\SsoController;
+use App\Models\Account;
+use App\Models\ActivityLog;
 use App\Models\DiscountCode;
 use App\Models\IntakeSubmission;
 use App\Models\Lead;
@@ -96,6 +100,11 @@ Route::get('/portal', fn () => view('portal'))->name('portal');
 // the Terms & Conditions can be accepted), then redirects to it. Guest-accessible, like checkout.
 Route::get('/carecloud-msa', CareCloudMsaController::class)->name('carecloud.msa');
 
+// "Unsubscribe" link in the "finish signing up" reminder emails (reminders:send-signup). Signed,
+// so it works without logging in.
+Route::get('/reminders/unsubscribe/{user}', SignupReminderUnsubscribeController::class)
+    ->name('reminders.unsubscribe')->middleware('signed');
+
 // SSO — browser-facing half of the token handoff issued by Api\SsoController::issueToken(). Lives
 // here (not routes/api.php) because logging in needs the session/cookie middleware the api group
 // doesn't have.
@@ -109,6 +118,12 @@ Route::post('/oauth/token', [OidcController::class, 'token'])->name('oidc.token'
 Route::match(['get', 'post'], '/oauth/userinfo', [OidcController::class, 'userinfo'])->name('oidc.userinfo');
 Route::get('/oidc/logout', [OidcController::class, 'logout'])->name('oidc.logout');
 Route::get('/lms/launch', [OidcController::class, 'launch'])->name('lms.launch')->middleware('auth');
+// First "Go to LMS": confirm the practice and pick a role (LMS practice onboarding, v6 A1/B1).
+Route::get('/lms/setup', fn () => view('lms.setup'))->name('lms.setup')->middleware('auth');
+// LMS practice onboarding Phase 3: the practice admin's team page (v6 C1) and the admin invite link (C4 → C2).
+Route::get('/lms/team', fn () => view('lms.team'))->name('lms.team')->middleware('auth');
+// Not behind 'auth' (guests go home): the invite has to reach the sign-in page and resume after.
+Route::get('/lms/invite/{lmsPractice}', LmsAdminInviteController::class)->name('lms.invite');
 
 // Swagger UI for partner developers integrating the SSO API — reads public/openapi/sso.yaml.
 Route::get('/api/docs', fn () => view('docs.sso-api'))->name('api.docs');
@@ -134,6 +149,12 @@ Route::middleware('auth')->group(function () {
         ->name('password.edit');
     Route::get('/payments/{paymentLog}/receipt', [PaymentReceiptController::class, 'show'])
         ->name('payments.receipt');
+    // The Empower hotline poster: a download that is logged (it is a static file otherwise).
+    Route::get('/account/hotline-poster', function (Request $request) {
+        ActivityLog::record('document.hotline_poster_downloaded', 'Downloaded the Compliance Hotline Poster', user: $request->user());
+
+        return response()->download(public_path('compliance hotline poster_empower.pdf'), 'compliance-hotline-poster.pdf');
+    })->name('account.hotline-poster');
     // My Account › Activity Log › Export CSV / Export PDF (the list as currently filtered).
     Route::get('/account/activity/export/{format}', AccountActivityExportController::class)
         ->whereIn('format', ['csv', 'pdf'])
@@ -171,9 +192,14 @@ Route::middleware(['admin'])->prefix('admin')->name('admin.')->group(function ()
     Route::get('/questionnaires/create', fn () => view('admin.questionnaires-form'))->name('questionnaires.create');
     Route::get('/questionnaires/{questionnaire}/edit', fn (Questionnaire $questionnaire) => view('admin.questionnaires-form', compact('questionnaire')))
         ->name('questionnaires.edit');
+    // Accounts & Users section (sidebar group): dashboard, accounts, intake reminders, users.
+    Route::get('/accounts/dashboard', fn () => view('admin.accounts-dashboard'))->name('accounts.dashboard');
+    Route::get('/accounts', fn () => view('admin.accounts'))->name('accounts');
+    Route::get('/accounts/{account}', fn (Account $account) => view('admin.account', compact('account')))->whereNumber('account')->name('accounts.show');
+    Route::get('/intake-reminders', fn () => view('admin.intake-reminders'))->name('intake-reminders');
     Route::get('/users', fn () => view('admin.users'))->name('users');
     Route::get('/users/create', fn () => view('admin.users-form'))->name('users.create');
-    Route::get('/users/{user}/edit', fn (User $user) => view('admin.users-form', compact('user')))
+    Route::get('/users/{user}/edit', fn (User $user) => view('admin.user-edit', compact('user')))
         ->name('users.edit');
     Route::get('/orders', fn () => view('admin.orders'))->name('orders');
     Route::get('/orders/{order}/edit', fn (Order $order) => view('admin.orders-form', compact('order')))
@@ -182,6 +208,7 @@ Route::middleware(['admin'])->prefix('admin')->name('admin.')->group(function ()
         'Content-Type' => 'application/pdf',
         'Content-Disposition' => "inline; filename=\"order-form-{$order->id}.pdf\"",
     ]))->name('orders.order-form');
+    Route::get('/lms-requests', fn () => view('admin.lms-requests'))->name('lms-requests');
     Route::get('/activity-log', fn () => view('admin.activity-log'))->name('activity-log');
     Route::get('/payment-logs', fn () => view('admin.payment-logs'))->name('payment-logs');
     Route::get('/payment-logs/{paymentLog}', fn (PaymentLog $paymentLog) => view('admin.payment-log-detail', compact('paymentLog')))

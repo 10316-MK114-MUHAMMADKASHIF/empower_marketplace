@@ -1,5 +1,6 @@
 <?php
 
+use App\Enums\DocumentType;
 use App\Models\ActivityLog;
 use App\Models\GeneratedDocument;
 use App\Models\Practice;
@@ -27,6 +28,19 @@ new class extends Component
         return auth()->user()->practice;
     }
 
+    /**
+     * Practice administrators change the hotline; everyone else sees it read-only. A practice that
+     * signed up directly belongs to its one user. A talkEHR / CareCloud practice is changed only
+     * by the user the partner flags as practice administrator.
+     */
+    #[Computed]
+    public function canChange(): bool
+    {
+        $user = auth()->user();
+
+        return $user->is_practice_admin || ! in_array($this->practice->source_system, ['talkehr', 'cch'], true);
+    }
+
     /** The 10 digits of a US number ("1" country code dropped), or null when it isn't one. */
     public static function digits(string $value): ?string
     {
@@ -46,6 +60,7 @@ new class extends Component
 
     public function edit(): void
     {
+        abort_unless($this->canChange, 403);
         // On the Empower hotline, "Use our own number" starts from an empty field.
         $own = $this->practice->uses_ehcp_hotline ? '' : (string) $this->practice->compliance_hotline_number;
         $current = self::digits($own);
@@ -64,6 +79,8 @@ new class extends Component
 
     public function save(): void
     {
+        abort_unless($this->canChange, 403);
+
         $digits = self::digits($this->draft);
 
         if ($digits === null) {
@@ -77,8 +94,9 @@ new class extends Component
         $changed = $practice->uses_ehcp_hotline || $number !== $practice->compliance_hotline_number;
 
         if ($changed) {
+            $old = $this->currentLabel($practice);
             $practice->update(['uses_ehcp_hotline' => false, 'compliance_hotline_number' => $number]);
-            $this->flagDocuments($practice, "Compliance hotline number set to {$number}");
+            $this->flagDocuments($practice, "Compliance hotline changed: {$old} → {$number}", $old, $number);
         }
 
         $this->finish($changed);
@@ -87,24 +105,38 @@ new class extends Component
     /** Switches back to the shared Empower Compliance Hotline, the other choice the sign-up wizard offers. */
     public function useEmpowerHotline(): void
     {
+        abort_unless($this->canChange, 403);
+
         $practice = $this->practice;
         $changed = ! $practice->uses_ehcp_hotline;
 
         if ($changed) {
+            $old = $this->currentLabel($practice);
             $practice->update(['uses_ehcp_hotline' => true, 'compliance_hotline_number' => null]);
-            $this->flagDocuments($practice, 'Compliance hotline set to the Empower Compliance Hotline');
+            $this->flagDocuments($practice, "Compliance hotline changed: {$old} → Empower Compliance Hotline ".Practice::EMPOWER_HOTLINE_PHONE, $old, Practice::EMPOWER_HOTLINE_PHONE);
         }
 
         $this->finish($changed);
     }
 
-    private function flagDocuments(Practice $practice, string $activity): void
+    private function currentLabel(Practice $practice): string
     {
-        GeneratedDocument::whereIn('order_id', $practice->user->orders()->pluck('id'))
-            ->where('is_stale', false)
-            ->update(['is_stale' => true, 'stale_reason' => 'hotline_updated']);
+        return $practice->uses_ehcp_hotline ? "Empower Compliance Hotline ".Practice::EMPOWER_HOTLINE_PHONE : ($practice->compliance_hotline_number ?: "no number");
+    }
 
-        ActivityLog::record('practice.hotline_updated', $activity, user: auth()->user(), subject: $practice);
+    private function flagDocuments(Practice $practice, string $activity, string $old, string $new): void
+    {
+        // Only the manuals that print the hotline.
+        $documents = GeneratedDocument::whereIn('order_id', $practice->user->orders()->pluck('id'))
+            ->whereIn('document_type', collect(DocumentType::cases())->filter->printsHotline()->map->value)
+            ->where('is_stale', false)
+            ->get();
+
+        $documents->each->markStale('hotline_updated');
+
+        ActivityLog::record('practice.hotline_updated', $activity, user: auth()->user(), subject: $practice, metadata: [
+            'old' => $old, 'new' => $new, 'flagged_documents' => $documents->map(fn ($d) => $d->document_type->label())->all(),
+        ]);
     }
 
     private function finish(bool $changed): void
@@ -133,13 +165,13 @@ $button ='inline-flex h-10 items-center rounded-lg border px-4 text-[13px] font-
             <h2 id="h-hotline" class="text-lg font-semibold text-[#12304f]">Compliance Hotline</h2>
             <p class="text-sm text-[#5d6e7f] mt-0.5">The number your staff can call to report compliance concerns. Shown in your compliance manuals. Changing it marks those documents for regeneration.</p>
         </div>
-        @unless($editing)
+        @if($this->canChange && ! $editing)
         <button type="button" wire:click="edit" data-hotline-edit class="{{ $button }} border-[#cbd5e1] bg-white text-[#173045] hover:bg-[#f4f7fb]">{{ match (true) { $usesEmpower => 'Use our own number', (bool) $number => 'Edit', default => 'Add hotline number' } }}</button>
-        @endunless
+        @endif
     </div>
 
     @if($editing)
-    <form wire:submit="save" novalidate class="mt-4.5" data-hotline-form
+    <form wire:submit="save" wire:confirm="Documents that show the hotline number will be marked for regeneration. Save this number?" novalidate class="mt-4.5" data-hotline-form
         x-data="{ draft: $wire.entangle('draft'), get digits() { let d = (this.draft || '').replace(/\D/g, ''); if (d.length === 11 && d[0] === '1') d = d.slice(1); return d }, get valid() { return this.digits.length === 10 }, get bad() { return (this.draft || '').length > 0 && ! this.valid && this.digits.length >= 10 } }">
         <label class="flex max-w-xs flex-col gap-1.5 text-[13px] font-medium text-[#173045]">Hotline number
             <input type="tel" inputmode="tel" autocomplete="tel" placeholder="(555) 555-0100" x-model="draft" aria-describedby="hotline-help"
@@ -155,7 +187,7 @@ $button ='inline-flex h-10 items-center rounded-lg border px-4 text-[13px] font-
         </div>
         @unless($usesEmpower)
         <p class="mt-3 text-[13px] text-[#5d6e7f]">Don't have a hotline of your own?
-            <button type="button" wire:click="useEmpowerHotline" data-hotline-use-empower
+            <button type="button" wire:click="useEmpowerHotline" wire:confirm="Switch to the Empower Compliance Hotline? Your compliance manuals will be marked for regeneration." data-hotline-use-empower
                 class="font-semibold text-[#0b7fb3] hover:underline">Use the Empower Compliance Hotline</button>
             (included in your package).</p>
         @endunless
@@ -167,12 +199,16 @@ $button ='inline-flex h-10 items-center rounded-lg border px-4 text-[13px] font-
         </span>
         <div>
             <p class="text-xs text-[#5d6e7f]">{{ $usesEmpower ? 'Empower Compliance Hotline' : 'Hotline number' }}</p>
-            <p class="text-lg font-semibold break-all {{ $number ? 'text-[#0f2a44]' : 'text-[#5d6e7f]' }}">{{ $number ?: 'No number added' }}</p>
+            <p class="text-lg font-semibold break-all {{ $number ? 'text-[#0f2a44]' : 'text-[#5d6e7f]' }}">{{ \App\Support\DisplayFormat::phone($number) ?: 'No number added' }}</p>
         </div>
         @if($usesEmpower)
         <span class="rounded-full bg-[#e6f3fb] px-2.5 py-0.5 text-xs font-semibold text-[#0b5f86]">Included in your package</span>
         @elseif(! $number)
         <span class="rounded-full bg-[#fdf0d8] px-2.5 py-0.5 text-xs font-semibold text-[#7a4a00]">Not added yet</span>
+        @endif
+        @if($this->canChange && ! $usesEmpower)
+        <button type="button" wire:click="useEmpowerHotline" wire:confirm="Switch to the Empower Compliance Hotline? Your compliance manuals will be marked for regeneration." data-hotline-use-empower
+            class="text-[13px] font-semibold text-[#0b7fb3] hover:underline">Use the Empower Compliance Hotline</button>
         @endif
     </div>
     {{-- The poster prints the Empower hotline number, so it's offered to practices using it (no approval needed). --}}
@@ -185,7 +221,7 @@ $button ='inline-flex h-10 items-center rounded-lg border px-4 text-[13px] font-
             <p class="text-sm font-semibold text-[#173045]">Compliance Hotline Poster</p>
             <p class="text-xs text-[#5d6e7f]">Print and post where staff can see it.</p>
         </div>
-        <a href="{{ asset('compliance%20hotline%20poster_empower.pdf') }}" download="compliance-hotline-poster.pdf"
+        <a href="{{ route('account.hotline-poster') }}"
             class="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#cbd5e1] bg-white px-3.5 text-[13px] font-semibold text-[#173045] hover:bg-[#f4f7fb] transition-colors">
             <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4M7 10l5 5 5-5M12 15V3" /></svg>
             Download

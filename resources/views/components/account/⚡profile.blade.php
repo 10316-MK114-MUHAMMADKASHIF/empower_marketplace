@@ -1,6 +1,7 @@
 <?php
 
 use App\Models\ActivityLog;
+use App\Support\DisplayFormat;
 use Livewire\Component;
 
 /**
@@ -22,7 +23,7 @@ $partner = match ($practice?->source_system) {
 $parts = preg_split('/\s+/', trim($user->name)) ?: [];
 $first = $parts[0] ?? '';
 $last = count($parts) > 1 ? end($parts) : '';
-$middle = count($parts) > 2 ? implode(' ', array_slice($parts, 1, -1)) : '';
+$middle = $user->middle_name ?: (count($parts) > 2 ? implode(' ', array_slice($parts, 1, -1)) : '');
 $initials = Str::upper(Str::substr($first, 0, 1).Str::substr($last, 0, 1));
 $role = $user->is_practice_admin ? 'Practice administrator' : null;
 $lastSynced = $partner
@@ -30,9 +31,10 @@ $lastSynced = $partner
     : null;
 $dummy = ($user->user_type ?? 'actual') === 'dummy';
 $fields = [
-    'Personal details' => [['First name', $first], ['Middle name', $middle], ['Last name', $last], ['Title', null]],
-    'Professional details' => [[$partner ? "Role ({$partner})" : 'Role', $role], ['NPI', null], ['Specialty', $practice?->specialty]],
-    'Contact' => [['Email', $user->email], ['Phone', null]],
+    'Personal details' => [['First name', $first], ['Middle name', $middle], ['Last name', $last], ['Title', $user->title]],
+    'Professional details' => [[$partner ? "Role ({$partner})" : 'Role', $role], ['NPI', $user->npi]],
+    // talkEHR has no personal phone for the user: its Phone is the practice's (their mapping).
+    'Contact' => [['Email', $user->email], ['Phone', DisplayFormat::phone($practice?->phone)]],
 ];
 @endphp
 

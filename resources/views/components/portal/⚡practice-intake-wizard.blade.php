@@ -34,7 +34,9 @@ use Livewire\WithFileUploads;
 
 new class extends Component
 {
-    use WithFileUploads;
+    use WithFileUploads {
+        _uploadErrored as private livewireUploadErrored;
+    }
 
     /** The batch of orders this intake covers — same array the parent portal tracks. */
     public array $orderIds = [];
@@ -240,6 +242,9 @@ new class extends Component
      *  here; a missing value is reported on Continue. */
     public function updated(string $property): void
     {
+        // An answer that was flagged ("Choose one option.") stops being flagged as soon as it is changed.
+        $this->resetErrorBag($property);
+
         if (in_array($property, self::PHONE_FIELDS, true)) {
             $this->{$property} = PhoneNumber::tidy($this->{$property});
             $this->validateOnly($property, [$property => PhoneNumber::rules(required: false)], $this->contactMessages());
@@ -1189,11 +1194,9 @@ new class extends Component
         ['pattern' => 'Compliance Committee', 'term' => 'Compliance Committee', 'definition' => 'A small group that helps the Compliance Officer oversee the compliance program.'],
     ];
 
-    /** Wraps the first mention of each glossary term in plain text with a dotted-underlined
-     *  <abbr> whose native `title` shows the definition on hover, tap or keyboard focus — the
-     *  browser's own tooltip affordance rather than a hand-built floating one, good enough for a
-     *  hover/focus-capable glossary aid. Escapes the input itself, so pass plain text and echo
-     *  the result unescaped. */
+    /** Wraps the first mention of each glossary term in plain text with a dotted-underlined term
+     *  whose definition opens in a tooltip on hover, keyboard focus or tap (termTooltip()).
+     *  Escapes the input itself, so pass plain text and echo the result unescaped. */
     public function glossify(string $plainText): string
     {
         $escaped = e($plainText);
@@ -1214,9 +1217,8 @@ new class extends Component
 
                 $used[] = $i;
 
-                // x-on:click.stop.prevent keeps tapping a term inside a checkbox/radio label from
-                // also toggling that control — the empty handler body still applies the modifiers.
-                return '<abbr tabindex="0" title="'.e($term['definition']).'" x-data x-on:click.stop.prevent="" class="underline decoration-dotted decoration-[#9ba9b7] underline-offset-2 cursor-help">'.$m[1].'</abbr>';
+                // The match comes from already-escaped text; termTooltip() escapes it again.
+                return $this->termTooltip(htmlspecialchars_decode($m[1], ENT_QUOTES), $term['definition']);
             }
 
             return $m[1];
@@ -1548,8 +1550,9 @@ new class extends Component
         $practice = $this->practice ?? Practice::create(['user_id' => auth()->id(), 'name' => $this->practiceName]);
 
         $practice->update([
-            'name' => $practice->is_profile_locked ? $practice->name : ($this->practiceName ?: $practice->name),
-            'specialty' => $this->specialty ?: null,
+            'name' => $practice->is_profile_locked || $practice->isPartnerLocked('name') ? $practice->name : ($this->practiceName ?: $practice->name),
+            // The partner's specialty can only be changed at the partner.
+            'specialty' => $practice->isPartnerLocked('specialty') ? $practice->specialty : ($this->specialty ?: null),
         ]);
 
         // The name lock takes effect the moment a real (non-skipped, non-saved-for-later) name is
@@ -1637,6 +1640,22 @@ new class extends Component
         }
     }
 
+    /**
+     * Checks the logo the moment it is picked. The preview below the picker can only draw PNG and
+     * JPG files, so anything else (or anything too large) is turned away here and dropped instead
+     * of reaching the preview.
+     */
+    public function updatedLogoFile(): void
+    {
+        try {
+            $this->validateOnly('logoFile', ['logoFile' => 'nullable|file|mimes:png,jpg,jpeg|max:2048']);
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            $this->logoFile = null;
+
+            throw $e;
+        }
+    }
+
     public function continueFromLogo(bool $stayOnScreen = false): void
     {
         $this->justSaved = false;
@@ -1714,18 +1733,36 @@ new class extends Component
     public function continueFromPractice(bool $skipValidation = false, bool $stayOnScreen = false): void
     {
         $this->justSaved = false;
+
+        // A partner practice's details that already have a value cannot be changed here, even by a tampered request.
+        if ($partnerPractice = $this->practice) {
+            if ($partnerPractice->isPartnerLocked('dba_name')) {
+                $this->dbaName = (string) $partnerPractice->dba_name;
+            }
+            if ($partnerPractice->isPartnerLocked('main_phone') || $partnerPractice->isPartnerLocked('phone')) {
+                $this->mainPhone = (string) ($partnerPractice->main_phone ?: $partnerPractice->phone);
+            }
+            if ($partnerPractice->isPartnerLocked('main_email')) {
+                $this->mainEmail = (string) $partnerPractice->main_email;
+            }
+        }
+
         $this->tidyContactFields();
 
         if (! $skipValidation) {
             $validator = Validator::make(
                 [
                     'legalPracticeName' => $this->legalPracticeName,
+                    'dbaName' => $this->dbaName,
+                    'otherEntities' => $this->otherEntities,
                     'mainPhone' => $this->mainPhone,
                     'mainEmail' => $this->mainEmail,
                     'practiceLocations' => $this->practiceLocations,
                 ],
                 [
                     'legalPracticeName' => 'required|string|max:200',
+                    'dbaName' => 'nullable|string|max:255',
+                    'otherEntities' => 'nullable|string|max:255',
                     'mainPhone' => PhoneNumber::rules(),
                     'mainEmail' => 'required|'.self::EMAIL_RULE,
                     'practiceLocations' => 'required|array|min:1',
@@ -1772,11 +1809,36 @@ new class extends Component
         'complianceOfficer' => 'Compliance Officer',
     ];
 
+    /** What each compliance role does, shown on hover over its title (same tooltip as the glossary terms). */
+    private const OFFICER_DESCRIPTIONS = [
+        'hipaaPrivacyOfficer' => 'The person who oversees how your practice uses and shares patient information. They own privacy policies, staff training, and patient privacy complaints.',
+        'hipaaSecurityOfficer' => 'The person who protects electronic patient information (ePHI). They run security risk assessments and manage safeguards like access controls and incident response.',
+        'releaseOfInfoOfficer' => 'The person who handles requests for copies of patient records from patients, attorneys, insurers, and others. They verify authorization and log what is released.',
+        'complianceOfficer' => 'The person who runs your compliance program, as OIG guidance recommends. They oversee billing and coding audits, exclusion checks, and reported concerns.',
+    ];
+
     /** @return array<string, string> */
     #[Computed]
     public function officerPrefixes(): array
     {
         return self::OFFICER_PREFIXES;
+    }
+
+    public function officerDescription(string $prefix): ?string
+    {
+        return self::OFFICER_DESCRIPTIONS[$prefix] ?? null;
+    }
+
+    /** A term with its explanation in our own tooltip (portal/_term-tooltip): hover or keyboard
+     *  focus on desktop, tap on phones, where the browser's title tooltip never shows. Escapes
+     *  both texts, so echo the result unescaped. */
+    public function termTooltip(string $label, string $description): string
+    {
+        return trim(view('components.portal._term-tooltip', [
+            'label' => $label,
+            'description' => $description,
+            'id' => 'term-tip-'.substr(md5($label.'|'.$description), 0, 10),
+        ])->render());
     }
 
     /** Quick-add roster for the Compliance Committee / governing board lists — deduplicated by
@@ -2022,7 +2084,7 @@ new class extends Component
                 $rules['itContactEmail'] = 'required|'.self::EMAIL_RULE;
             }
 
-            $this->validate($rules, $this->contactMessages());
+            $this->validate($rules, ['itMode.required' => 'Choose one option.', 'itMode.in' => 'Choose one option.', ...$this->contactMessages()]);
         }
 
         $this->practice?->update([
@@ -2424,6 +2486,12 @@ new class extends Component
             return;
         }
 
+        if (mb_strlen((string) $response) > 10000) {
+            $this->addError('currentResponse', 'Please keep your answer under 10,000 characters.');
+
+            return;
+        }
+
         $submission = $this->currentSubmission;
 
         // The combo fans its one response out across every real question it absorbs, so each
@@ -2583,12 +2651,33 @@ new class extends Component
     public string $callNotes = '';
 
     /**
+     * Livewire reports a file over its temporary upload limit as "The documentFiles.0 field must
+     * not be greater than 20480 kilobytes". Say what the client can do about it instead.
+     */
+    public function _uploadErrored($name, $errorsInJson, $isMultiple)
+    {
+        if (is_string($name) && (str_starts_with($name, 'documentFiles') || str_starts_with($name, 'categoryFiles') || $name === 'logoFile')) {
+            $this->dispatch('upload:errored', name: $name)->self();
+
+            $message = $name === 'logoFile'
+                ? 'The logo is too large. Use a PNG or JPG image under 2 MB.'
+                : 'That file is too large. Files can be up to 20 MB.';
+
+            throw \Illuminate\Validation\ValidationException::withMessages([$name => $message]);
+        }
+
+        return $this->livewireUploadErrored($name, $errorsInJson, $isMultiple);
+    }
+
+    /**
      * @return array<string, string>
      */
     public function messages(): array
     {
         return [
             'callPhone.regex' => 'Please enter a valid international phone number, digits only (e.g. +15551234567).',
+            'logoFile.mimes' => 'The logo must be a PNG or JPG image.',
+            'logoFile.max' => 'The logo is too large. Use an image under 2 MB.',
         ];
     }
 
@@ -2767,6 +2856,11 @@ new class extends Component
                     <x-spinner class="h-3.5 w-3.5" /> Loading&hellip;
                 </span>
             </button>
+            {{-- Back to Step 1 (checkout / subscription): the portal listens for this event. Shown from the
+                 start, so it is available even while the intake is still getting ready. --}}
+            <button type="button" wire:click="$dispatch('go-to-payment-step')" data-back-to-checkout
+                class="mt-3 inline-flex items-center gap-1 text-sm font-semibold text-[#5d6e7f] hover:text-[#173045] hover:underline transition-colors">&larr;
+                Back to checkout</button>
             @endif
 
             <p class="text-sm text-[#5d6e7f] mt-5">Questions first? <button type="button" wire:click="openCallDialog"
@@ -3136,19 +3230,22 @@ new class extends Component
                         <label class="block text-sm font-semibold text-[#31465b] mb-1.5">Practice name <span
                                 class="text-red-500">*</span></label>
                         <input wire:model.live="practiceName" type="text" placeholder="Riverside Family Medicine"
-                            required maxlength="150" {{ $this->practice?->is_profile_locked ? 'disabled' : '' }}
+                            required maxlength="150" {{ $this->practice?->is_profile_locked || $this->practice?->isPartnerLocked('name') ? 'disabled' : '' }}
                         class="w-full rounded-xl border {{ $errors->has('practiceName') ? 'border-red-400' :
-                        'border-[#dbe4ee]' }} {{ $this->practice?->is_profile_locked ? 'bg-[#f0f4f8] cursor-not-allowed'
+                        'border-[#dbe4ee]' }} {{ $this->practice?->is_profile_locked || $this->practice?->isPartnerLocked('name') ? 'bg-[#f0f4f8] cursor-not-allowed'
                         : 'bg-[#f8fbfd]' }} px-4 py-2.5 text-sm text-[#173045] focus:outline-none focus:ring-2
                         focus:ring-[#0b9ed0] focus:border-transparent transition">
                         @error('practiceName') <p class="mt-1 text-xs text-red-600">{{ $message }}</p> @enderror
+                        @if($this->practice?->isPartnerLocked('name'))
+                        <p class="mt-1 text-xs text-[#5d6e7f]" data-partner-locked="name">From your {{ $this->practice->source_system === 'cch' ? 'CareCloud' : 'talkEHR' }} account. To change it, update it there.</p>
+                        @endif
                     </div>
 
                     <div>
                         <label class="block text-sm font-semibold text-[#31465b] mb-1.5">Specialty <span
                                 class="text-red-500">*</span></label>
-                        <select wire:model.live="specialty"
-                            class="w-full rounded-xl border {{ $errors->has('specialty') ? 'border-red-400' : 'border-[#dbe4ee]' }} bg-[#f8fbfd] px-4 py-2.5 text-sm text-[#173045] focus:outline-none focus:ring-2 focus:ring-[#0b9ed0] focus:border-transparent transition">
+                        <select wire:model.live="specialty" @disabled($this->practice?->isPartnerLocked('specialty'))
+                            class="w-full rounded-xl border {{ $errors->has('specialty') ? 'border-red-400' : 'border-[#dbe4ee]' }} {{ $this->practice?->isPartnerLocked('specialty') ? 'bg-[#f0f4f8] cursor-not-allowed' : 'bg-[#f8fbfd]' }} px-4 py-2.5 text-sm text-[#173045] focus:outline-none focus:ring-2 focus:ring-[#0b9ed0] focus:border-transparent transition">
                             <option value="">Select your specialty</option>
                             @if($specialty !== '' && ! in_array($specialty, Practice::SPECIALTIES, true))
                             <option value="{{ $specialty }}" selected>{{ $specialty }}</option>
@@ -3385,7 +3482,7 @@ new class extends Component
                         <label
                             class="rounded-lg border border-[#dbe4ee] px-3.5 py-1.5 text-xs font-semibold text-[#5d6e7f] hover:bg-[#f4f7fb] cursor-pointer transition-colors">
                             Replace
-                            <input wire:model.live="logoFile" type="file" accept=".png,.jpg,.jpeg,.svg" class="hidden">
+                            <input wire:model.live="logoFile" type="file" accept=".png,.jpg,.jpeg" class="hidden">
                         </label>
                         <button type="button" wire:click="$set('logoFile', null)"
                             class="text-xs font-semibold text-red-600 hover:underline">Remove</button>
@@ -3402,7 +3499,7 @@ new class extends Component
                         <label
                             class="rounded-lg border border-[#dbe4ee] px-3.5 py-1.5 text-xs font-semibold text-[#5d6e7f] hover:bg-[#f4f7fb] cursor-pointer transition-colors">
                             Replace
-                            <input wire:model.live="logoFile" type="file" accept=".png,.jpg,.jpeg,.svg" class="hidden">
+                            <input wire:model.live="logoFile" type="file" accept=".png,.jpg,.jpeg" class="hidden">
                         </label>
                         <button type="button" wire:click="removeLogo" wire:confirm="Remove your practice logo?"
                             class="text-xs font-semibold text-red-600 hover:underline">Remove</button>
@@ -3415,8 +3512,8 @@ new class extends Component
                         class="w-11 h-11 rounded-full bg-white border border-[#dbe4ee] text-[#0b9ed0] flex items-center justify-center mb-1">&#8593;</span>
                     <span class="text-sm text-[#173045]"><strong class="font-semibold text-[#12304f]">Click to upload
                             logo</strong> or drag it here</span>
-                    <span class="text-xs text-[#5d6e7f]">PNG, JPG or SVG &middot; under 500 KB</span>
-                    <input wire:model.live="logoFile" type="file" accept=".png,.jpg,.jpeg,.svg" class="hidden">
+                    <span class="text-xs text-[#5d6e7f]">PNG or JPG &middot; under 2 MB</span>
+                    <input wire:model.live="logoFile" type="file" accept=".png,.jpg,.jpeg" class="hidden">
                 </label>
                 @endif
                 @error('logoFile') <p class="mt-2 text-xs text-red-600">{{ $message }}</p> @enderror
@@ -3523,13 +3620,13 @@ new class extends Component
                     <div>
                         <label class="block text-sm font-semibold text-[#31465b] mb-1.5">DBA <span
                                 class="text-xs font-normal text-[#8592a1]">(if any)</span></label>
-                        <input wire:model="dbaName" type="text"
-                            class="w-full rounded-xl border border-[#dbe4ee] bg-[#f8fbfd] px-4 py-2.5 text-sm text-[#173045] focus:outline-none focus:ring-2 focus:ring-[#0b9ed0] focus:border-transparent transition">
+                        <input wire:model="dbaName" type="text" maxlength="255" @readonly($this->practice?->isPartnerLocked('dba_name'))
+                            class="w-full rounded-xl border border-[#dbe4ee] {{ $this->practice?->isPartnerLocked('dba_name') ? 'bg-[#f0f4f8] cursor-not-allowed' : 'bg-[#f8fbfd]' }} px-4 py-2.5 text-sm text-[#173045] focus:outline-none focus:ring-2 focus:ring-[#0b9ed0] focus:border-transparent transition">
                     </div>
                     <div>
                         <label class="block text-sm font-semibold text-[#31465b] mb-1.5">Other entities <span
                                 class="text-xs font-normal text-[#8592a1]">(if any)</span></label>
-                        <input wire:model="otherEntities" type="text"
+                        <input wire:model="otherEntities" type="text" maxlength="255"
                             class="w-full rounded-xl border border-[#dbe4ee] bg-[#f8fbfd] px-4 py-2.5 text-sm text-[#173045] focus:outline-none focus:ring-2 focus:ring-[#0b9ed0] focus:border-transparent transition">
                     </div>
                     <div>
@@ -3537,8 +3634,8 @@ new class extends Component
                                 class="text-red-500">*</span></label>
                         <input wire:model.blur="mainPhone" type="tel" inputmode="tel" autocomplete="tel-national" required maxlength="14" placeholder="(555) 555-5555"
                             pattern="\(\d{3}\) \d{3}-\d{4}" title="(XXX) XXX-XXXX"
-                            x-on:input="$el.value = formatUsPhone($el.value)"
-                            class="w-full rounded-xl border {{ $errors->has('mainPhone') ? 'border-red-400' : 'border-[#dbe4ee]' }} bg-[#f8fbfd] px-4 py-2.5 text-sm text-[#173045] focus:outline-none focus:ring-2 focus:ring-[#0b9ed0] focus:border-transparent transition">
+                            x-on:input="$el.value = formatUsPhone($el.value)" @readonly($this->practice?->isPartnerLocked('main_phone') || $this->practice?->isPartnerLocked('phone'))
+                            class="w-full rounded-xl border {{ $errors->has('mainPhone') ? 'border-red-400' : 'border-[#dbe4ee]' }} {{ $this->practice?->isPartnerLocked('main_phone') || $this->practice?->isPartnerLocked('phone') ?'bg-[#f0f4f8] cursor-not-allowed' : 'bg-[#f8fbfd]' }} px-4 py-2.5 text-sm text-[#173045] focus:outline-none focus:ring-2 focus:ring-[#0b9ed0] focus:border-transparent transition">
                         @error('mainPhone') <p class="mt-1 text-xs text-red-600">{{ $message }}</p> @enderror
                     </div>
                     <div>
@@ -3546,12 +3643,12 @@ new class extends Component
                                 class="text-red-500">*</span></label>
                         <input wire:model.blur="mainEmail" type="email" autocomplete="email" required maxlength="150"
                             pattern="[^\s@]+@[^\s@]+\.[^\s@]+"
-                            title="Please include a domain extension, e.g. name@example.com"
-                            class="w-full rounded-xl border {{ $errors->has('mainEmail') ? 'border-red-400' : 'border-[#dbe4ee]' }} bg-[#f8fbfd] px-4 py-2.5 text-sm text-[#173045] focus:outline-none focus:ring-2 focus:ring-[#0b9ed0] focus:border-transparent transition">
+                            title="Please include a domain extension, e.g. name@example.com" @readonly($this->practice?->isPartnerLocked('main_email'))
+                            class="w-full rounded-xl border {{ $errors->has('mainEmail') ? 'border-red-400' : 'border-[#dbe4ee]' }} {{ $this->practice?->isPartnerLocked('main_email') ? 'bg-[#f0f4f8] cursor-not-allowed' : 'bg-[#f8fbfd]' }} px-4 py-2.5 text-sm text-[#173045] focus:outline-none focus:ring-2 focus:ring-[#0b9ed0] focus:border-transparent transition">
                         @error('mainEmail') <p class="mt-1 text-xs text-red-600">{{ $message }}</p> @enderror
                         {{-- Quick add: puts the account's email (entered at sign-up) back in one click. --}}
                         @php $accountEmail = auth()->user()?->email; @endphp
-                        @if($accountEmail && strcasecmp(trim($mainEmail), $accountEmail) !== 0)
+                        @if($accountEmail && strcasecmp(trim($mainEmail), $accountEmail) !== 0 && ! $this->practice?->isPartnerLocked('main_email'))
                         <button type="button" wire:click="useAccountEmailAsMainEmail" data-use-account-email
                             class="mt-1.5 inline-flex max-w-full items-center gap-1 text-xs font-semibold text-[#0b7fb3] hover:underline">
                             <span aria-hidden="true">+</span>
@@ -3640,7 +3737,14 @@ new class extends Component
                 @endphp
                 <div class="rounded-xl border border-[#dbe4ee] bg-[#f8fbfd] p-4">
                     <div class="flex items-center justify-between gap-3 mb-3 flex-wrap">
-                        <p class="text-sm font-semibold text-[#12304f]">{{ $label }}</p>
+                        <p class="text-sm font-semibold text-[#12304f]" data-officer-title="{{ $prefix }}">
+                            @if($description = $this->officerDescription($prefix))
+                            {{-- Same hover / tap / focus tooltip as the glossary terms (glossify()). --}}
+                            {!! $this->termTooltip($label, $description) !!}
+                            @else
+                            {{ $label }}
+                            @endif
+                        </p>
                         @if(count($quickAddOptions) > 0 || trim((string) $this->{$prefix.'Name'}) !== '')
                         <span class="flex flex-wrap items-center gap-1.5 text-xs text-[#5d6e7f]">
                             @if(count($quickAddOptions) > 0)
@@ -4521,7 +4625,7 @@ new class extends Component
                         wire:key="response-field-{{ $currentQuestionId }}">
                         <label for="qText" class="block text-sm font-semibold text-[#173045] mb-1.5">Practice response
                             <span class="text-red-500">*</span></label>
-                        <textarea wire:model="currentResponse" x-on:input="text = $event.target.value" id="qText"
+                        <textarea wire:model="currentResponse" maxlength="10000" x-on:input="text = $event.target.value" id="qText"
                             rows="8" placeholder="Describe your practice's process&hellip;"
                             class="w-full rounded-xl border {{ $errors->has('currentResponse') ? 'border-red-400' : 'border-[#dbe4ee]' }} bg-[#f8fbfd] px-4 py-2.5 text-sm text-[#173045] leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#0b9ed0] focus:border-transparent transition"></textarea>
                         @error('currentResponse') <p class="mt-1 text-xs text-red-600">{{ $message }}</p> @enderror
@@ -4736,7 +4840,7 @@ new class extends Component
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4">
                     <div>
                         <label class="block text-xs font-bold text-[#31465b] mb-1.5">Phone number</label>
-                        <input wire:model="callPhone" type="tel" placeholder="+1 555 123 4567"
+                        <input wire:model="callPhone" type="tel" placeholder="+15551234567" maxlength="16" inputmode="tel"
                             class="w-full rounded-xl border border-[#dbe4ee] bg-[#f8fbfd] px-3.5 py-2.5 text-sm text-[#173045] focus:outline-none focus:ring-2 focus:ring-[#0b9ed0] focus:border-transparent transition">
                         @error('callPhone') <p class="mt-1 text-xs text-red-600">{{ $message }}</p> @enderror
                     </div>
