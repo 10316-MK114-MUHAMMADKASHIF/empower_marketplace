@@ -177,6 +177,24 @@ class MoodleAccountLookupTest extends TestCase
         $this->assertNull($cdr->fresh()->moodle_company_id);
     }
 
+    public function test_a_company_found_by_this_practices_code_is_moved_off_a_practice_with_a_stale_link(): void
+    {
+        $stale = LmsPractice::create(['source' => 'talkehr', 'external_practice_id' => '1011163', 'company_code' => 'TEHR-1011163', 'name' => 'Testing Practice', 'moodle_company_id' => 30]);
+        $demo = LmsPractice::create(['source' => 'talkehr', 'external_practice_id' => '5110642', 'company_code' => 'TEHR-5110642', 'name' => 'TESTING DEMO PRACTICE']);
+        Http::fake([
+            '*' => fn ($request) => Http::response(match ($request['wsfunction']) {
+                'block_iomad_company_admin_get_companies' => ['companies' => [['id' => 30, 'code' => 'TEHR-5110642']]],
+                default => [],
+            }),
+        ]);
+
+        $this->assertSame(30, (new MoodleClient)->ensureCompany($demo));
+
+        $this->assertSame(30, $demo->fresh()->moodle_company_id);
+        $this->assertNull($stale->fresh()->moodle_company_id);
+        $this->assertDatabaseHas('activity_logs', ['event_type' => 'lms.company_relinked']);
+    }
+
     public function test_the_company_that_really_carries_the_code_wins_over_the_create_reply(): void
     {
         LmsPractice::create(['source' => 'marketplace', 'external_practice_id' => '53', 'company_code' => 'MP-53', 'name' => 'CareCloud Test', 'moodle_company_id' => 28]);

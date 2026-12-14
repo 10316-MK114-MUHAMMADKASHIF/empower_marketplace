@@ -260,6 +260,7 @@ class LmsApprovalsTest extends TestCase
     public function test_the_empower_team_approving_admin_sets_the_practice_admin(): void
     {
         $team = $this->empowerAdmin();
+        $this->join($this->staff('Jordan Reyes'), LmsRole::Provider);
         $sam = $this->staff('Sam Lee');
         $membership = $this->join($sam, LmsRole::Admin);
 

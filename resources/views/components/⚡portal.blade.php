@@ -1136,6 +1136,13 @@ new class extends Component
             $this->billingCycle = $cycle->value;
         }
 
+        // A colleague joining an already set-up practice never picks a package: send them to My Account.
+        if ($user?->isPracticeMember()) {
+            $this->redirect(route('account'), navigate: true);
+
+            return;
+        }
+
         if (! $user) {
             $this->step = 1;
             $slug = request()->query('package') ?? session()->pull('intended_package');

@@ -241,6 +241,21 @@ class User extends Authenticatable
         return $this->hasOne(Practice::class);
     }
 
+    /**
+     * A colleague who joined a practice that is already set up: they have no order of their own, but
+     * their account (the practice's partner id, or the Marketplace account they were added to) does.
+     * The practice details are already synced and the package was bought by someone else, so they
+     * don't see the package screens, the plan or the documents (see My Account).
+     */
+    public function isPracticeMember(): bool
+    {
+        if ($this->isAdmin() || $this->orders()->exists()) {
+            return false;
+        }
+
+        return $this->practice?->account?->orders()->exists() ?? false;
+    }
+
     /** Why this user can't sign in: deactivated themselves, or their practice's account is suspended
      *  or inactive. Null when they can. Empower admins belong to no account. */
     public function signInBlockMessage(): ?string

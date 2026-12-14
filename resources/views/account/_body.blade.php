@@ -4,7 +4,8 @@ Each section is its own Livewire component in resources/views/components/account
 $user = auth()->user();
 $isClient = ! $user->isAdmin();
 $account = \App\Services\ClientAccount::for($user);
-$hasOrders = $isClient && $account->orders()->isNotEmpty();
+$isMember = $isClient && $user->isPracticeMember();
+$hasOrders = $isClient && ! $isMember && $account->orders()->isNotEmpty();
 $practice = $isClient ? $user->practice : null;
 $twoFactorOff = ! $user->hasEnabledTwoFactorAuthentication();
 $openQuestions = $hasOrders
@@ -13,7 +14,7 @@ $openQuestions = $hasOrders
     : 0;
 
 $sections = array_filter([
-    'overview' => $isClient ? 'Overview' : null,
+    'overview' => $isClient && ! $isMember ? 'Overview' : null,
     'next-steps' => $hasOrders ? "What's next" : null,
     'profile' => $isClient ? 'My Profile' : null,
     'plan' => $hasOrders ? 'Plan' : null,
@@ -110,7 +111,9 @@ $sectionIcons = [
             </div>
             @endif
 
+            @unless($isMember)
             <livewire:account.overview />
+            @endunless
             @if($hasOrders)
             <livewire:account.next-steps />
             @endif

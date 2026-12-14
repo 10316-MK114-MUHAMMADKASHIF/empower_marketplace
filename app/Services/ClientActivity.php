@@ -118,6 +118,11 @@ class ClientActivity
     {
         $practice = $this->user->practice;
 
+        // A colleague who joined an already set-up practice only ever sees their own activity.
+        if ($this->user->isPracticeMember()) {
+            return [$this->user->id];
+        }
+
         if (! $this->user->is_practice_admin || blank($practice?->external_practice_id) || blank($practice->source_system)) {
             return [$this->user->id];
         }

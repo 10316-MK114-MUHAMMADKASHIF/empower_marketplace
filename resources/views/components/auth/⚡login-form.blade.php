@@ -142,6 +142,11 @@ new class extends Component
             return [route('admin.dashboard'), false];
         }
 
+        // A colleague joining a practice that is already set up has no package to choose: My Account.
+        if ($user->isPracticeMember()) {
+            return [route('account'), false];
+        }
+
         if ($package = session('intended_package')) {
             return [route('portal', array_filter([
                 'package' => $package,

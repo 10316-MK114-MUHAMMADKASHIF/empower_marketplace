@@ -14,6 +14,8 @@ class AccountActivityExportController extends Controller
     {
         $user = $request->user();
         abort_if($user->isAdmin(), 404);
+        // Colleagues who joined an existing practice can't export the log.
+        abort_if($user->isPracticeMember(), 403);
 
         $type = array_key_exists((string) $request->query('type'), ClientActivity::TYPES) ? (string) $request->query('type') : 'all';
         $range = array_key_exists((string) $request->query('range'), ClientActivity::RANGES) ? (string) $request->query('range') : '7';

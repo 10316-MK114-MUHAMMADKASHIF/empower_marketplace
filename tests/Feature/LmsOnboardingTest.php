@@ -138,8 +138,10 @@ class LmsOnboardingTest extends TestCase
     public function test_anyone_else_asking_for_admin_gets_training_now_and_a_pending_request(): void
     {
         $this->fakeLms();
-        $staff = $this->talkehrClient();
         $onboarding = app(LmsOnboarding::class);
+        $first = $this->talkehrClient();
+        $onboarding->join($first, $onboarding->practiceFor($first), LmsRole::Provider);
+        $staff = $this->talkehrClient('1011163', buy: false);
 
         $membership = $onboarding->join($staff, $onboarding->practiceFor($staff), LmsRole::Admin);
 
@@ -338,8 +340,37 @@ class LmsOnboardingTest extends TestCase
             ->assertSee('Welcome, Jordan')
             ->assertSee('Practice admin: Wayne Best')
             ->assertSet('role', 'office_manager')
-            ->assertSee('Needs approval')
-            ->assertSee('Wayne Best will review your reports access.');
+            ->assertSee('Reports need approval')
+            ->assertSee('Wayne Best will review your reports access.')
+            ->assertDontSee('data-lms-role="admin"', false);
+    }
+
+    public function test_the_first_person_of_a_practice_is_its_admin_and_nobody_after_them_is_offered_the_role(): void
+    {
+        $this->fakeLms();
+        $first = $this->talkehrClient(user: ['title' => 'Nurse Practitioner']);
+        $onboarding = app(LmsOnboarding::class);
+
+        Livewire::actingAs($first)->test('lms.onboarding')
+            ->assertSet('role', 'admin')
+            ->assertSee('data-lms-role="admin"', false)
+            ->assertSee('no approval needed');
+
+        $membership = $onboarding->join($first, $onboarding->practiceFor($first), LmsRole::Admin);
+        $this->assertSame(LmsRole::MANAGER_COMPANY, $membership->manager_type);
+
+        $later = $this->talkehrClient('1011163', buy: false, user: ['is_practice_admin' => true]);
+
+        Livewire::actingAs($later)->test('lms.onboarding')
+            ->assertDontSee('data-lms-role="admin"', false)
+            ->assertSee('data-lms-role="provider"', false)
+            ->assertSee('data-lms-role="np"', false)
+            ->assertSee('data-lms-role="office_manager"', false)
+            ->set('role', 'admin')
+            ->call('continue')
+            ->assertHasErrors('role');
+
+        $this->assertSame(0, $later->lmsMemberships()->count());
     }
 
     public function test_continuing_joins_the_practice_and_opens_the_lms(): void

@@ -84,6 +84,14 @@ new class extends Component
             return;
         }
 
+        // Only the first person of a practice is its admin; the role isn't offered to anyone else.
+        if ($this->role === LmsRole::Admin->value && ! $onboarding->canPickAdmin(auth()->user(), $practice)) {
+            $this->role = $onboarding->suggestedRole(auth()->user(), $practice)->value;
+            $this->addError('role', "{$practice->name} already has an admin. Pick one of the other roles.");
+
+            return;
+        }
+
         $membership = $onboarding->join(auth()->user(), $practice, LmsRole::from($this->role));
 
         if ($membership->joined_at !== null) {
@@ -219,7 +227,7 @@ $stateCourse = $practice?->state && isset($stateNames[$practice->state]) && arra
         <p class="mt-1 text-sm text-empower-muted">Pick the one that fits you best. Your training starts straight away, whichever you pick.</p>
 
         <div class="mt-4 grid sm:grid-cols-2 gap-3" role="radiogroup" aria-label="Your role">
-            @foreach(LmsRole::cases() as $option)
+            @foreach(array_filter(LmsRole::cases(), fn (LmsRole $o) => $o !== LmsRole::Admin || $onboarding->canPickAdmin($user, $practice)) as $option)
             @php
                 $needsApproval = $onboarding->needsApproval($user, $practice, $option);
                 $badge = match (true) {

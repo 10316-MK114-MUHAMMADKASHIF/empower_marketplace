@@ -3,9 +3,11 @@
 namespace App\Services;
 
 use App\Enums\LmsRole;
+use App\Models\ActivityLog;
 use App\Models\LmsPractice;
 use App\Models\User;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use RuntimeException;
 
@@ -124,6 +126,7 @@ class MoodleClient
 
         $companyId = (int) ($this->findCompanyByCode($practice->company_code)['id'] ?? 0);
         $how = 'Moodle already has a company with this code';
+        $foundByCode = $companyId !== 0;
 
         if ($companyId === 0) {
             $companyId = $this->createCompany($practice->name, $practice->company_code);
@@ -136,6 +139,24 @@ class MoodleClient
 
         // One Moodle company per practice: never point two practices at the same one.
         $owner = LmsPractice::where('moodle_company_id', $companyId)->whereKeyNot($practice->id)->first();
+
+        // The company carries THIS practice's code (IOMAD keeps codes unique), so a link to it from
+        // another practice is stale: that practice's code is different. Typically a test company was
+        // recoded in Moodle, or the two systems were reset separately. The code is the source of
+        // truth: release the stale link so this practice can use its own company. The other
+        // practice gets (or finds) a company of its own on its next setup.
+        if ($owner && $foundByCode) {
+            $owner->update(['moodle_company_id' => null]);
+            Log::warning('Moodle company relinked by code', [
+                'company_id' => $companyId, 'now' => $practice->company_code, 'was_linked_to' => $owner->company_code,
+            ]);
+            ActivityLog::record(
+                'lms.company_relinked',
+                "Moodle company #{$companyId} carries the code {$practice->company_code}, so it was moved from {$owner->name} ({$owner->company_code}) to {$practice->name}.",
+                metadata: ['company_id' => $companyId, 'from' => $owner->company_code, 'to' => $practice->company_code],
+            );
+            $owner = null;
+        }
 
         if ($owner) {
             throw new RuntimeException("Moodle company #{$companyId} for {$practice->name} ({$practice->company_code}) is already linked to {$owner->name} ({$owner->company_code}). Check company #{$companyId} in Moodle (IOMAD › Companies) before re-running setup. [{$how}]");

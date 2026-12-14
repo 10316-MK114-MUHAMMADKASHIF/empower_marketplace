@@ -69,10 +69,35 @@ class LmsOnboarding
         return (bool) $user->is_practice_admin;
     }
 
-    /** BR-03: the source role, pre-selected on the role screen: admin on record, else from their title. */
+    /**
+     * Whether this user may take the Admin role: the first person to set the practice up is its
+     * admin, and so is the admin on record while the practice still has none. Everyone who joins a
+     * practice that already has an admin (or other members) picks one of the other three roles.
+     */
+    public function canPickAdmin(User $user, ?LmsPractice $practice): bool
+    {
+        if ($practice === null) {
+            return false;
+        }
+
+        // Someone who already holds the role keeps it.
+        if ($practice->memberships()->where('user_id', $user->id)->where('manager_type', LmsRole::MANAGER_COMPANY)->whereNull('suspended_at')->exists()) {
+            return true;
+        }
+
+        if ($practice->hasAdmin()) {
+            return false;
+        }
+
+        $others = $practice->memberships()->whereNotNull('joined_at')->where('user_id', '!=', $user->id)->exists();
+
+        return ! $others || $this->isAdminOnRecord($user, $practice);
+    }
+
+    /** BR-03: the source role, pre-selected on the role screen: the practice's admin, else from their title. */
     public function suggestedRole(User $user, ?LmsPractice $practice): LmsRole
     {
-        if ($practice !== null && $this->isAdminOnRecord($user, $practice)) {
+        if ($this->canPickAdmin($user, $practice)) {
             return LmsRole::Admin;
         }
 
@@ -94,7 +119,7 @@ class LmsOnboarding
     public function needsApproval(User $user, LmsPractice $practice, LmsRole $role): bool
     {
         return match ($role) {
-            LmsRole::Admin => ! ($this->isAdminOnRecord($user, $practice) && ! $practice->hasAdmin()),
+            LmsRole::Admin => ! $this->canPickAdmin($user, $practice),
             LmsRole::OfficeManager => true,
             default => false,
         };
